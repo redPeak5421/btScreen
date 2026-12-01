@@ -1,0 +1,1596 @@
+import Foundation
+import CoreGraphics
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import BTScreenCore
+
+/// Errors thrown while initializing or running macOS global input capture.
+public enum InputCaptureError: LocalizedError, Equatable, Sendable {
+    case accessibilityOrInputMonitoringDenied
+    case eventTapCreationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .accessibilityOrInputMonitoringDenied:
+            return "尚未授予「辅助功能」权限（当前仅支持 btScreen 窗口在前台时接管键鼠）。"
+        case .eventTapCreationFailed:
+            return "创建全局事件拦截器失败，请确认「辅助功能」已勾选后重试。"
+        }
+    }
+}
+
+/// macOS global + frontmost keyboard, shortcut, mouse, and trackpad capture engine.
+///
+/// Design highlights:
+/// - Prefers `.cgSessionEventTap` on a dedicated `.userInteractive` background `CFRunLoop`
+///   (works with Accessibility permission alone, unlike `.cghidEventTap` which drops keyboard
+///   events unless Input Monitoring is also granted).
+/// - Activates `btScreen` and pushes `PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled)` while
+///   capturing so macOS `WindowServer` does NOT hijack `⌘Space`, `⌘Tab`, `⌃Space`, `F3`, `F4`, or `⌘H`.
+/// - Installs an automatic `NSEvent` local monitor fallback while capturing: if `CGEventTap`
+///   is active, upstream `return nil` prevents events from ever reaching the local monitor (zero
+///   duplicates); if `CGEventTap` is unavailable (e.g. before TCC Accessibility is granted), the
+///   local monitor seamlessly captures all keys, shortcuts, clicks, moves, and scrolls while
+///   `btScreen` is frontmost without triggering AppKit menus (`⌘H`/`⌘Q`) or system error beeps.
+/// - Privacy: never logs keystrokes, keycodes, or typed characters.
+public final class MacInputCaptureEngine: InputCaptureBackend {
+
+    // MARK: - Private Types
+
+    private final class TapCallbackBox {
+        weak var engine: MacInputCaptureEngine?
+
+        init(engine: MacInputCaptureEngine) {
+            self.engine = engine
+        }
+    }
+
+    /// Transparent full-screen shield view that owns the macOS WindowServer cursor rectangle while
+    /// capturing, guaranteeing a 0-alpha invisible cursor sprite even across app-activation transitions.
+    private final class CaptureShieldView: NSView {
+        static let invisibleCursor: NSCursor = {
+            let size = NSSize(width: 16, height: 16)
+            let image = NSImage(size: size)
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 16,
+                pixelsHigh: 16,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 16 * 4,
+                bitsPerPixel: 32
+            ) {
+                if let ptr = rep.bitmapData {
+                    memset(ptr, 0, 16 * 16 * 4)
+                }
+                image.addRepresentation(rep)
+            }
+            return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+        }()
+
+        private var trackingArea: NSTrackingArea?
+
+        override var acceptsFirstResponder: Bool { true }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.cursorUpdate, .mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: Self.invisibleCursor)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            Self.invisibleCursor.set()
+        }
+    }
+
+    /// Transparent borderless key window ensuring `btScreen` genuinely owns both WindowServer key focus
+    /// AND WindowServer cursor ownership while capturing, so `PushSymbolicHotKeyMode` suppresses
+    /// `⌘⇧3`/`⌘⇧4`/`⌘Space`/`⌘Tab` AND the Mac cursor stays 100% invisible and frozen.
+    private final class CaptureKeyFocusWindow: NSWindow {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+    }
+
+    // MARK: - Constants
+
+    private static let escapeKeyCode: UInt16 = 53
+    private static let tabKeyCode: UInt16 = 0x30
+    private static let capsLockKeyCode: UInt16 = 0x39
+    private static let functionGlobeKeyCode: UInt16 = 0x3F
+    private static let tripleEscapeWindowSeconds: TimeInterval = 1.2
+    private static let capsLockDebounceSeconds: TimeInterval = 0.16
+    private static let syntheticCmdTabUserData: Int64 = 0x4254_5343_5254_4142 // "BTSCRTAB"
+
+    // Device-dependent modifier masks from <IOKit/hidsystem/IOLLEvent.h>
+    private static let deviceLeftControlMask: UInt64  = 0x0000_0001
+    private static let deviceLeftShiftMask: UInt64    = 0x0000_0002
+    private static let deviceRightShiftMask: UInt64   = 0x0000_0004
+    private static let deviceLeftCommandMask: UInt64  = 0x0000_0008
+    private static let deviceRightCommandMask: UInt64 = 0x0000_0010
+    private static let deviceLeftAltMask: UInt64      = 0x0000_0020
+    private static let deviceRightAltMask: UInt64     = 0x0000_0040
+    private static let deviceRightControlMask: UInt64 = 0x0000_2000
+
+    /// IMPORTANT: Never include `NX_SYSDEFINED` (14) in the background `CGEventTap`!
+    /// Calling `NSEvent(cgEvent:)` on a CapsLock `NX_SYSDEFINED` event from a background thread
+    /// invokes HIToolbox TSM input-source APIs that assert `dispatch_assert_queue(main)` and crash.
+    private static let monitoredEventMask: CGEventMask = {
+        let eventTypes: [CGEventType] = [
+            .keyDown,
+            .keyUp,
+            .flagsChanged,
+            .mouseMoved,
+            .leftMouseDown,
+            .leftMouseUp,
+            .leftMouseDragged,
+            .rightMouseDown,
+            .rightMouseUp,
+            .rightMouseDragged,
+            .otherMouseDown,
+            .otherMouseUp,
+            .otherMouseDragged,
+            .scrollWheel
+        ]
+        return eventTypes.reduce(CGEventMask(0)) { partial, type in
+            partial | (CGEventMask(1) << CGEventMask(type.rawValue))
+        }
+    }()
+
+    // MARK: - Synchronization & Queues
+
+    private let stateLock = NSLock()
+    private let cursorLock = NSLock()
+    private let eventDispatchQueue = DispatchQueue(
+        label: "com.btscreen.input.dispatch",
+        qos: .userInteractive
+    )
+
+    // MARK: - Guarded State (protected by `stateLock` / `cursorLock`)
+
+    private var _isCapturing: Bool = false
+    private var _lockCursorWhileCapturing: Bool
+    private var _cursorDisassociated: Bool = false
+    private var _cursorHiddenByEngine: Bool = false // Protected by `cursorLock` (strictly 1-for-1 balanced)
+    private var _appKitCursorHidden: Bool = false   // Protected by `cursorLock` (main-thread NSCursor hide/unhide)
+    private var _preCaptureCursorOrigin: CGPoint?
+    private var _parkedCursorPoint: CGPoint?
+    private var _lastWarpUptime: TimeInterval = 0
+    private var _lastWarpVector: CGPoint = .zero
+    private var _hotkey: HotkeyCombo = .defaultToggle
+    private var _switchDeviceHotkey: HotkeyCombo = .defaultSwitchDevice
+    private var _enableTripleEsc: Bool = true
+    private var _enableCmdTabPassThrough: Bool = true
+    private var _escTimestamps: [TimeInterval] = []
+    private var _lastCapsLockTimestamp: TimeInterval = 0
+    private var _fnKeyDownSolo: Bool = false
+
+    private var _onCaptureStateChanged: ((Bool, CaptureExitReason?) -> Void)?
+    private var _onInputEvent: ((CapturedInputEvent) -> Void)?
+    private var _onToggleHotkeyPressed: (() -> Void)?
+    private var _onSwitchDeviceHotkeyPressed: (() -> Void)?
+    private var _onUncapturedMouseMoved: ((_ location: CGPoint, _ dx: Double, _ dy: Double, _ isLeftDragging: Bool) -> Void)?
+    private var _onUncapturedLeftMouseUp: ((_ location: CGPoint) -> Void)?
+
+    private var _eventTap: CFMachPort?
+    private var _runLoopSource: CFRunLoopSource?
+    private var _tapRunLoop: CFRunLoop?
+    private var _tapThread: Thread?
+    private var _tapExitSemaphore: DispatchSemaphore?
+    private var _callbackBox: TapCallbackBox?
+
+    // Main-thread owned symbolic hotkey suppression, menu suppression, focus shield & local fallback
+    private var _symbolicHotKeyToken: UnsafeMutableRawPointer?
+    private var _localEventMonitor: Any?
+    private var _savedMainMenu: NSMenu?
+    private var _captureFocusWindow: CaptureKeyFocusWindow?
+    private weak var _previousFrontmostApp: NSRunningApplication?
+    private var _localCommandKeyTokens: [UInt16: UInt64] = [:]
+    private var _localCommandTokenCounter: UInt64 = 0
+    private var _appDeactivateObserver: NSObjectProtocol?
+    private var _appDidBecomeActiveObserver: NSObjectProtocol?
+
+    // MARK: - Notification Observers
+
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+
+    // MARK: - Public Properties
+
+    public private(set) var isCapturing: Bool {
+        get { stateLock.withLock { _isCapturing } }
+        set { stateLock.withLock { _isCapturing = newValue } }
+    }
+
+    public var onCaptureStateChanged: ((Bool, CaptureExitReason?) -> Void)? {
+        get { stateLock.withLock { _onCaptureStateChanged } }
+        set { stateLock.withLock { _onCaptureStateChanged = newValue } }
+    }
+
+    public var onInputEvent: ((CapturedInputEvent) -> Void)? {
+        get { stateLock.withLock { _onInputEvent } }
+        set { stateLock.withLock { _onInputEvent = newValue } }
+    }
+
+    public var onToggleHotkeyPressed: (() -> Void)? {
+        get { stateLock.withLock { _onToggleHotkeyPressed } }
+        set { stateLock.withLock { _onToggleHotkeyPressed = newValue } }
+    }
+
+    public var onSwitchDeviceHotkeyPressed: (() -> Void)? {
+        get { stateLock.withLock { _onSwitchDeviceHotkeyPressed } }
+        set { stateLock.withLock { _onSwitchDeviceHotkeyPressed = newValue } }
+    }
+
+    public var onUncapturedMouseMoved: ((_ location: CGPoint, _ dx: Double, _ dy: Double, _ isLeftDragging: Bool) -> Void)? {
+        get { stateLock.withLock { _onUncapturedMouseMoved } }
+        set { stateLock.withLock { _onUncapturedMouseMoved = newValue } }
+    }
+
+    public var onUncapturedLeftMouseUp: ((_ location: CGPoint) -> Void)? {
+        get { stateLock.withLock { _onUncapturedLeftMouseUp } }
+        set { stateLock.withLock { _onUncapturedLeftMouseUp = newValue } }
+    }
+
+    // MARK: - Lifecycle
+
+    public init(lockCursorWhileCapturing: Bool = true) {
+        self._lockCursorWhileCapturing = lockCursorWhileCapturing
+        installSystemSafetyObservers()
+    }
+
+    deinit {
+        removeSystemSafetyObservers()
+        stopMonitoring()
+        setCursorHidden(false)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    }
+
+    // MARK: - Public API
+
+    public func updateLockCursor(_ lock: Bool) {
+        var shouldLockNow = false
+        var shouldUnlockNow = false
+
+        stateLock.withLock {
+            _lockCursorWhileCapturing = lock
+            if _isCapturing {
+                if lock && !_cursorDisassociated {
+                    _cursorDisassociated = true
+                    let currentOrigin = _preCaptureCursorOrigin ?? Self.currentCGMouseLocation()
+                    _preCaptureCursorOrigin = currentOrigin
+                    _parkedCursorPoint = Self.safeInteriorParkPoint(near: currentOrigin)
+                    shouldLockNow = true
+                } else if !lock && _cursorDisassociated {
+                    _cursorDisassociated = false
+                    _parkedCursorPoint = nil
+                    shouldUnlockNow = true
+                }
+            }
+        }
+
+        if shouldLockNow {
+            engageHardwareCursorLock()
+            runOnMain { [weak self] in
+                guard let self else { return }
+                if let win = self._captureFocusWindow {
+                    self.configureFocusWindowGeometryAndMouseShield(win, lockCursor: true)
+                }
+                self.enforceMainThreadCursorInvisible(true)
+            }
+        } else if shouldUnlockNow {
+            releaseHardwareCursorLock(warpTo: nil)
+            runOnMain { [weak self] in
+                guard let self else { return }
+                if let win = self._captureFocusWindow {
+                    self.configureFocusWindowGeometryAndMouseShield(win, lockCursor: false)
+                }
+                self.enforceMainThreadCursorInvisible(false)
+            }
+        }
+    }
+
+    public func startMonitoring(hotkey: HotkeyCombo, enableTripleEsc: Bool) throws {
+        var existingTapToReuse: CFMachPort?
+
+        stateLock.withLock {
+            _hotkey = hotkey
+            _enableTripleEsc = enableTripleEsc
+            _escTimestamps.removeAll()
+            if let tap = _eventTap, CFMachPortIsValid(tap) {
+                existingTapToReuse = tap
+            }
+        }
+
+        if let tap = existingTapToReuse {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            return
+        }
+
+        stopMonitoring()
+
+        let startupSemaphore = DispatchSemaphore(value: 0)
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        let box = TapCallbackBox(engine: self)
+        var startupError: InputCaptureError?
+
+        let thread = Thread { [weak self] in
+            let retainedBox = box
+            let userInfo = Unmanaged.passUnretained(retainedBox).toOpaque()
+
+            let tap = Self.createEventTap(userInfo: userInfo)
+            guard let eventTap = tap else {
+                if !AXIsProcessTrusted() {
+                    startupError = .accessibilityOrInputMonitoringDenied
+                } else {
+                    startupError = .eventTapCreationFailed
+                }
+                startupSemaphore.signal()
+                exitSemaphore.signal()
+                return
+            }
+
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0),
+                  let runLoop = CFRunLoopGetCurrent()
+            else {
+                CFMachPortInvalidate(eventTap)
+                startupError = .eventTapCreationFailed
+                startupSemaphore.signal()
+                exitSemaphore.signal()
+                return
+            }
+
+            CFRunLoopAddSource(runLoop, source, .commonModes)
+            CGEvent.tapEnable(tap: eventTap, enable: true)
+
+            if let engine = self {
+                engine.stateLock.withLock {
+                    engine._eventTap = eventTap
+                    engine._runLoopSource = source
+                    engine._tapRunLoop = runLoop
+                    engine._tapExitSemaphore = exitSemaphore
+                    engine._callbackBox = retainedBox
+                }
+            } else {
+                CGEvent.tapEnable(tap: eventTap, enable: false)
+                CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                CFMachPortInvalidate(eventTap)
+                startupSemaphore.signal()
+                exitSemaphore.signal()
+                return
+            }
+
+            startupSemaphore.signal()
+            CFRunLoopRun()
+
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFRunLoopRemoveSource(runLoop, source, .commonModes)
+            CFMachPortInvalidate(eventTap)
+            exitSemaphore.signal()
+            withExtendedLifetime(retainedBox) {}
+        }
+
+        thread.name = "com.btscreen.input.capture"
+        thread.qualityOfService = .userInteractive
+
+        stateLock.withLock {
+            _tapThread = thread
+        }
+
+        thread.start()
+        startupSemaphore.wait()
+
+        if let error = startupError {
+            stateLock.withLock {
+                _tapThread = nil
+                _tapExitSemaphore = nil
+                _callbackBox = nil
+            }
+            throw error
+        }
+    }
+
+    public func stopMonitoring() {
+        setCapturing(false, reason: nil)
+
+        var tapToStop: CFMachPort?
+        var sourceToRemove: CFRunLoopSource?
+        var runLoopToStop: CFRunLoop?
+        var threadToWait: Thread?
+        var exitSemaphore: DispatchSemaphore?
+
+        stateLock.withLock {
+            tapToStop = _eventTap
+            sourceToRemove = _runLoopSource
+            runLoopToStop = _tapRunLoop
+            threadToWait = _tapThread
+            exitSemaphore = _tapExitSemaphore
+
+            _eventTap = nil
+            _runLoopSource = nil
+            _tapRunLoop = nil
+            _tapThread = nil
+            _tapExitSemaphore = nil
+            _callbackBox = nil
+            _escTimestamps.removeAll()
+        }
+
+        if let tap = tapToStop {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let rl = runLoopToStop, let source = sourceToRemove {
+            CFRunLoopRemoveSource(rl, source, .commonModes)
+        }
+        if let tap = tapToStop {
+            CFMachPortInvalidate(tap)
+        }
+        if let rl = runLoopToStop {
+            CFRunLoopStop(rl)
+        }
+
+        if let sem = exitSemaphore, threadToWait != Thread.current {
+            _ = sem.wait(timeout: .now() + 1.0)
+        }
+    }
+
+    public func updateHotkey(_ hotkey: HotkeyCombo, enableTripleEsc: Bool) {
+        stateLock.withLock {
+            _hotkey = hotkey
+            _enableTripleEsc = enableTripleEsc
+            _escTimestamps.removeAll()
+        }
+    }
+
+    public func updateSwitchDeviceHotkey(_ hotkey: HotkeyCombo) {
+        stateLock.withLock {
+            _switchDeviceHotkey = hotkey
+        }
+    }
+
+    public func updateCmdTabPassThrough(_ enabled: Bool) {
+        stateLock.withLock {
+            _enableCmdTabPassThrough = enabled
+        }
+    }
+
+    public func enterCaptureAtEdge(anchorPoint: CGPoint) {
+        stateLock.withLock {
+            _preCaptureCursorOrigin = anchorPoint
+            _parkedCursorPoint = Self.safeInteriorParkPoint(near: anchorPoint)
+        }
+        setCapturing(true, reason: nil)
+    }
+
+    public func exitCaptureWarpingCursor(to targetPoint: CGPoint, reason: CaptureExitReason = .edgeTransition) {
+        setCapturingInternal(false, reason: reason, cmdTabShift: nil, explicitExitPoint: targetPoint, asyncCallback: false)
+    }
+
+    public func setCapturing(_ enabled: Bool, reason: CaptureExitReason?) {
+        setCapturingInternal(enabled, reason: reason, cmdTabShift: nil, explicitExitPoint: nil, asyncCallback: false)
+    }
+
+    private func setCapturingInternal(
+        _ enabled: Bool,
+        reason: CaptureExitReason?,
+        cmdTabShift: Bool?,
+        explicitExitPoint: CGPoint?,
+        asyncCallback: Bool
+    ) {
+        var didChange = false
+        var stateCallback: ((Bool, CaptureExitReason?) -> Void)?
+        var shouldLockCursor = false
+        var restoreOrigin: CGPoint?
+
+        stateLock.withLock {
+            guard _isCapturing != enabled else {
+                if !enabled {
+                    if _cursorDisassociated {
+                        _cursorDisassociated = false
+                    }
+                    restoreOrigin = explicitExitPoint ?? _preCaptureCursorOrigin
+                    _preCaptureCursorOrigin = nil
+                    _parkedCursorPoint = nil
+                }
+                return
+            }
+
+            _isCapturing = enabled
+            _escTimestamps.removeAll()
+            _fnKeyDownSolo = false
+            didChange = true
+            stateCallback = _onCaptureStateChanged
+
+            if enabled {
+                let origin = _preCaptureCursorOrigin ?? Self.currentCGMouseLocation()
+                _preCaptureCursorOrigin = origin
+                if _lockCursorWhileCapturing {
+                    _cursorDisassociated = true
+                    _parkedCursorPoint = _parkedCursorPoint ?? Self.safeInteriorParkPoint(near: origin)
+                    shouldLockCursor = true
+                } else {
+                    _cursorDisassociated = false
+                    _parkedCursorPoint = nil
+                }
+            } else {
+                _cursorDisassociated = false
+                restoreOrigin = explicitExitPoint ?? _preCaptureCursorOrigin
+                _preCaptureCursorOrigin = nil
+                _parkedCursorPoint = nil
+            }
+        }
+
+        if !didChange {
+            if !enabled {
+                releaseHardwareCursorLock(warpTo: explicitExitPoint ?? restoreOrigin)
+                runOnMain { [weak self] in
+                    self?.enforceMainThreadCursorInvisible(false)
+                }
+            }
+            return
+        }
+
+        if enabled {
+            if shouldLockCursor {
+                engageHardwareCursorLock()
+            }
+        } else {
+            releaseHardwareCursorLock(warpTo: restoreOrigin)
+        }
+
+        runOnMain { [weak self] in
+            guard let self else { return }
+            self.applyMainThreadCaptureHooks(enabled: enabled, reason: reason)
+            if !enabled, reason == .cmdTabSwitch, let hasShift = cmdTabShift {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
+                    self?.postSyntheticCmdTab(hasShift: hasShift)
+                }
+            }
+        }
+
+        if let callback = stateCallback {
+            if asyncCallback {
+                eventDispatchQueue.async {
+                    callback(enabled, reason)
+                }
+            } else {
+                callback(enabled, reason)
+            }
+        }
+    }
+
+    private static func currentCGMouseLocation() -> CGPoint {
+        if let cgLoc = CGEvent(source: nil)?.location {
+            return cgLoc
+        }
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        return CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    /// Computes a safe interior point at least 72pt away from all display edges so the parked cursor
+    /// can never trigger Mac Dock auto-show, Stage Manager, Menu Bar, or Hot Corners while capturing.
+    private static func safeInteriorParkPoint(near point: CGPoint) -> CGPoint {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let margin: CGFloat = 72.0
+        let minX = bounds.minX + min(margin, bounds.width * 0.25)
+        let maxX = bounds.maxX - min(margin, bounds.width * 0.25)
+        let minY = bounds.minY + min(margin, bounds.height * 0.25)
+        let maxY = bounds.maxY - min(margin, bounds.height * 0.25)
+        return CGPoint(
+            x: min(max(point.x, minX), maxX),
+            y: min(max(point.y, minY), maxY)
+        )
+    }
+
+    private static func zeroLocalWarpSuppressionIntervals() {
+        CGEventSource(stateID: .combinedSessionState)?.localEventsSuppressionInterval = 0.0
+        CGEventSource(stateID: .hidSystemState)?.localEventsSuppressionInterval = 0.0
+    }
+
+    private func engageHardwareCursorLock() {
+        Self.zeroLocalWarpSuppressionIntervals()
+        let beforePos = Self.currentCGMouseLocation()
+        let parkTarget: CGPoint? = stateLock.withLock {
+            guard _isCapturing && _lockCursorWhileCapturing else { return nil }
+            let target = _parkedCursorPoint ?? Self.safeInteriorParkPoint(near: beforePos)
+            _parkedCursorPoint = target
+            let jump = CGPoint(x: target.x - beforePos.x, y: target.y - beforePos.y)
+            if hypot(jump.x, jump.y) > 1.5 {
+                _lastWarpUptime = ProcessInfo.processInfo.systemUptime
+                _lastWarpVector = jump
+            }
+            return target
+        }
+        guard let parkTarget else { return }
+
+        setCursorHidden(true)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        if hypot(parkTarget.x - beforePos.x, parkTarget.y - beforePos.y) > 1.5 {
+            CGWarpMouseCursorPosition(parkTarget)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        }
+    }
+
+    private func releaseHardwareCursorLock(warpTo destination: CGPoint?) {
+        Self.zeroLocalWarpSuppressionIntervals()
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        if let destination {
+            CGWarpMouseCursorPosition(destination)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        }
+        setCursorHidden(false)
+    }
+
+    /// Checks whether a mouse move delta is a synthetic jump injected by `CGWarpMouseCursorPosition`
+    /// and re-pins the hardware cursor if `WindowServer` ever reset disassociation.
+    private func filterWarpAndKeepCursorPinned(liveLocation: CGPoint?, dx: Double, dy: Double) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        var needsRepinTo: CGPoint?
+        var isSyntheticWarpJump = false
+
+        stateLock.withLock {
+            guard _isCapturing && _lockCursorWhileCapturing else { return }
+            if now - _lastWarpUptime < 0.045 {
+                let warpMag = hypot(_lastWarpVector.x, _lastWarpVector.y)
+                let moveMag = hypot(dx, dy)
+                let dot = dx * Double(_lastWarpVector.x) + dy * Double(_lastWarpVector.y)
+                if warpMag > 4.0 && dot > 0 && moveMag >= max(18.0, Double(warpMag) * 0.45) {
+                    isSyntheticWarpJump = true
+                    _lastWarpUptime = 0
+                    _lastWarpVector = .zero
+                    return
+                }
+            }
+
+            if let liveLocation, let parked = _parkedCursorPoint {
+                let drift = hypot(liveLocation.x - parked.x, liveLocation.y - parked.y)
+                if drift > 10.0 {
+                    _lastWarpUptime = now
+                    _lastWarpVector = CGPoint(x: parked.x - liveLocation.x, y: parked.y - liveLocation.y)
+                    needsRepinTo = parked
+                }
+            }
+        }
+
+        if let target = needsRepinTo {
+            Self.zeroLocalWarpSuppressionIntervals()
+            setCursorHidden(true)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            CGWarpMouseCursorPosition(target)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        }
+
+        return !isSyntheticWarpJump
+    }
+
+    private func setCursorHidden(_ shouldHide: Bool) {
+        cursorLock.withLock {
+            if shouldHide && !_cursorHiddenByEngine {
+                _ = CGDisplayHideCursor(CGMainDisplayID())
+                _cursorHiddenByEngine = true
+            } else if !shouldHide && _cursorHiddenByEngine {
+                _cursorHiddenByEngine = false
+                _ = CGDisplayShowCursor(CGMainDisplayID())
+            }
+        }
+    }
+
+    private func enforceMainThreadCursorInvisible(_ invisible: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.enforceMainThreadCursorInvisible(invisible)
+            }
+            return
+        }
+        cursorLock.withLock {
+            if invisible {
+                if !_appKitCursorHidden {
+                    NSCursor.hide()
+                    _appKitCursorHidden = true
+                }
+                CaptureShieldView.invisibleCursor.set()
+            } else {
+                if _appKitCursorHidden {
+                    NSCursor.unhide()
+                    _appKitCursorHidden = false
+                }
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    private func triggerCmdTabPassThroughExit(hasShift: Bool) {
+        setCapturingInternal(
+            false,
+            reason: .cmdTabSwitch,
+            cmdTabShift: hasShift,
+            explicitExitPoint: nil,
+            asyncCallback: !Thread.isMainThread
+        )
+    }
+
+    private func postSyntheticCmdTab(hasShift: Bool) {
+        guard !isCapturing else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        var flags: CGEventFlags = .maskCommand
+        if hasShift {
+            flags.insert(.maskShift)
+        }
+        guard let tabDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(Self.tabKeyCode), keyDown: true),
+              let tabUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(Self.tabKeyCode), keyDown: false)
+        else {
+            return
+        }
+        tabDown.flags = flags
+        tabUp.flags = flags
+        tabDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCmdTabUserData)
+        tabUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCmdTabUserData)
+        tabDown.post(tap: .cghidEventTap)
+        tabUp.post(tap: .cghidEventTap)
+    }
+
+    private static func isCmdTabChord(keyCode: UInt16, modifiers: HIDModifiers) -> Bool {
+        guard keyCode == tabKeyCode else { return false }
+        let hasCommand = modifiers.contains(.leftGUI) || modifiers.contains(.rightGUI)
+        let hasControlOrAlt = modifiers.contains(.leftControl)
+            || modifiers.contains(.rightControl)
+            || modifiers.contains(.leftAlt)
+            || modifiers.contains(.rightAlt)
+        return hasCommand && !hasControlOrAlt
+    }
+
+    // MARK: - Main-Thread Symbolic HotKey Suppression & Zero-TCC Local Fallback
+
+    private func runOnMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    private func applyMainThreadCaptureHooks(enabled: Bool, reason: CaptureExitReason? = nil) {
+        if enabled {
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                _previousFrontmostApp = front
+            } else {
+                _previousFrontmostApp = nil
+            }
+
+            // Temporarily clear AppKit's main menu while capturing so Carbon/AppKit never steals
+            // ⌘H (Hide btScreen), ⌘Q (Quit), ⌘W, ⌘M, or ⌘C/V/X/A/Z, and never plays NSBeep().
+            if _savedMainMenu == nil, let currentMenu = NSApplication.shared.mainMenu {
+                _savedMainMenu = currentMenu
+                NSApplication.shared.mainMenu = NSMenu()
+            }
+
+            let shouldLockCursor = stateLock.withLock { _lockCursorWhileCapturing }
+            let focusWindow = ensureCaptureFocusWindow(lockCursor: shouldLockCursor)
+            NSApplication.shared.activate()
+            focusWindow.makeKeyAndOrderFront(nil)
+            if let shield = focusWindow.contentView {
+                focusWindow.makeFirstResponder(shield)
+                focusWindow.invalidateCursorRects(for: shield)
+            }
+
+            if _symbolicHotKeyToken == nil {
+                _symbolicHotKeyToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+            }
+            installLocalFallbackMonitorIfNeeded()
+            installDeactivateGuardIfNeeded()
+
+            if shouldLockCursor {
+                enforceMainThreadCursorInvisible(true)
+                engageHardwareCursorLock()
+                // macOS `NSApp.activate()` transitions asynchronously in WindowServer and resets
+                // cursor association/visibility on completion; re-assert on settle ticks as well.
+                for delayMs in [35, 110] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                        guard let self else { return }
+                        let activeLock = self.stateLock.withLock { self._isCapturing && self._lockCursorWhileCapturing }
+                        guard activeLock else { return }
+                        self.enforceMainThreadCursorInvisible(true)
+                        self.engageHardwareCursorLock()
+                        if let win = self._captureFocusWindow, let shield = win.contentView {
+                            win.invalidateCursorRects(for: shield)
+                        }
+                    }
+                }
+            }
+        } else {
+            removeDeactivateGuard()
+            removeLocalFallbackMonitor()
+            _localCommandKeyTokens.removeAll()
+
+            if let token = _symbolicHotKeyToken {
+                PopSymbolicHotKeyMode(token)
+                _symbolicHotKeyToken = nil
+            }
+
+            if let savedMenu = _savedMainMenu {
+                NSApplication.shared.mainMenu = savedMenu
+                _savedMainMenu = nil
+            }
+
+            _captureFocusWindow?.orderOut(nil)
+            enforceMainThreadCursorInvisible(false)
+
+            if reason == .cmdTabSwitch {
+                // Keep focus neutral while user holds ⌘ so synthetic ⌘+Tab opens Dock's live App Switcher HUD.
+                _previousFrontmostApp = nil
+            } else if let prev = _previousFrontmostApp {
+                _previousFrontmostApp = nil
+                if !prev.isTerminated {
+                    prev.activate()
+                }
+            } else {
+                NSApplication.shared.windows.first { $0.isVisible && $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    private func ensureCaptureFocusWindow(lockCursor: Bool) -> CaptureKeyFocusWindow {
+        if let existing = _captureFocusWindow {
+            configureFocusWindowGeometryAndMouseShield(existing, lockCursor: lockCursor)
+            return existing
+        }
+        let win = CaptureKeyFocusWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+        win.isOpaque = false
+        win.hasShadow = false
+        win.hidesOnDeactivate = false
+        win.isReleasedWhenClosed = false
+        win.acceptsMouseMovedEvents = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        let shieldView = CaptureShieldView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        shieldView.autoresizingMask = [.width, .height]
+        win.contentView = shieldView
+        configureFocusWindowGeometryAndMouseShield(win, lockCursor: lockCursor)
+        _captureFocusWindow = win
+        return win
+    }
+
+    private func configureFocusWindowGeometryAndMouseShield(_ window: NSWindow, lockCursor: Bool) {
+        if lockCursor {
+            let unionFrame = NSScreen.screens.reduce(NSRect.null) { partial, screen in
+                partial.union(screen.frame)
+            }
+            let resolvedFrame = unionFrame.isNull
+                ? NSRect(x: 0, y: 0, width: 1920, height: 1080)
+                : unionFrame
+            // Alpha 0.001 is completely invisible to the eye while forcing Quartz WindowServer
+            // hit-testing to recognize `btScreen` as the window under the pointer (required on macOS 14+
+            // for WindowServer to honor cursor hiding and invisible cursor rects).
+            window.backgroundColor = NSColor(white: 0.0, alpha: 0.001)
+            window.ignoresMouseEvents = false
+            window.setFrame(resolvedFrame, display: false)
+            if let shield = window.contentView {
+                window.invalidateCursorRects(for: shield)
+            }
+        } else {
+            window.backgroundColor = .clear
+            window.ignoresMouseEvents = true
+            if let frame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+                window.setFrame(NSRect(x: frame.midX, y: frame.maxY - 2, width: 1, height: 1), display: false)
+            }
+        }
+    }
+
+    private func installDeactivateGuardIfNeeded() {
+        if _appDidBecomeActiveObserver == nil {
+            _appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                let activeLock = self.stateLock.withLock { self._isCapturing && self._lockCursorWhileCapturing }
+                guard activeLock else { return }
+                // WindowServer resets cursor association & visibility upon app switch completion;
+                // immediately re-apply cursor disassociation and 0-alpha cursor shield!
+                self.enforceMainThreadCursorInvisible(true)
+                self.engageHardwareCursorLock()
+                if let win = self._captureFocusWindow, let shield = win.contentView {
+                    win.invalidateCursorRects(for: shield)
+                }
+            }
+        }
+
+        guard _appDeactivateObserver == nil else { return }
+        _appDeactivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let (capturing, hasGlobalTap, cursorLocked) = self.stateLock.withLock {
+                (self._isCapturing, self._eventTap != nil, self._cursorDisassociated)
+            }
+            guard capturing else { return }
+            if !hasGlobalTap {
+                // Without Accessibility CGEventTap, losing frontmost focus means we can no longer
+                // capture keys — exit cleanly instead of leaving a misleading HUD on screen.
+                self.setCapturing(false, reason: .permissionRevoked)
+            } else if cursorLocked {
+                // Keep btScreen frontmost while cursor is locked so symbolic hotkeys (⌘⇧3/4) and cursor shield stay active.
+                NSApplication.shared.activate()
+                self._captureFocusWindow?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    private func removeDeactivateGuard() {
+        if let obs = _appDeactivateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            _appDeactivateObserver = nil
+        }
+        if let activeObs = _appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(activeObs)
+            _appDidBecomeActiveObserver = nil
+        }
+    }
+
+    private func installLocalFallbackMonitorIfNeeded() {
+        guard _localEventMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown,
+            .keyUp,
+            .flagsChanged,
+            .systemDefined,
+            .mouseMoved,
+            .leftMouseDown,
+            .leftMouseUp,
+            .leftMouseDragged,
+            .rightMouseDown,
+            .rightMouseUp,
+            .rightMouseDragged,
+            .otherMouseDown,
+            .otherMouseUp,
+            .otherMouseDragged,
+            .scrollWheel
+        ]
+        _localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] nsEvent in
+            guard let self else { return nsEvent }
+            return self.handleLocalNSEvent(nsEvent)
+        }
+    }
+
+    private func removeLocalFallbackMonitor() {
+        if let monitor = _localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            _localEventMonitor = nil
+        }
+    }
+
+    /// Fallback capture path when `CGEventTap` did not swallow the event (e.g. Accessibility not yet granted).
+    /// Note: When `CGEventTap` IS active, it returns `nil` upstream so events never reach this monitor.
+    private func handleLocalNSEvent(_ nsEvent: NSEvent) -> NSEvent? {
+        let capturing = stateLock.withLock { _isCapturing }
+        guard capturing else { return nsEvent }
+
+        switch nsEvent.type {
+        case .keyDown:
+            let keyCode = nsEvent.keyCode
+            let modifiers = Self.hidModifiers(fromNSEventFlags: nsEvent.modifierFlags)
+            let isRepeat = nsEvent.isARepeat
+
+            let (matchedHotkey, toggleCallback, matchedSwitch, switchCallback, cmdTabPassThrough) = stateLock.withLock {
+                () -> (Bool, (() -> Void)?, Bool, (() -> Void)?, Bool) in
+                let mToggle = _hotkey.matches(keyCode: keyCode, modifiers: modifiers)
+                let mSwitch = _switchDeviceHotkey.matches(keyCode: keyCode, modifiers: modifiers)
+                return (
+                    mToggle,
+                    mToggle ? _onToggleHotkeyPressed : nil,
+                    mSwitch,
+                    mSwitch ? _onSwitchDeviceHotkeyPressed : nil,
+                    _enableCmdTabPassThrough
+                )
+            }
+            if matchedHotkey {
+                if !isRepeat, let toggleCallback {
+                    eventDispatchQueue.async { toggleCallback() }
+                }
+                return nil
+            }
+            if matchedSwitch {
+                if !isRepeat, let switchCallback {
+                    eventDispatchQueue.async { switchCallback() }
+                }
+                return nil
+            }
+
+            stateLock.withLock { _fnKeyDownSolo = false }
+
+            if cmdTabPassThrough && Self.isCmdTabChord(keyCode: keyCode, modifiers: modifiers) {
+                if isRepeat { return nil }
+                let hasShift = modifiers.contains(.leftShift) || modifiers.contains(.rightShift)
+                triggerCmdTabPassThroughExit(hasShift: hasShift)
+                return nil
+            }
+
+            if keyCode == Self.escapeKeyCode && !isRepeat {
+                if checkAndTriggerTripleEscapeExit() {
+                    return nil
+                }
+            }
+
+            // macOS AppKit suppresses `.keyUp` whenever `.command` (⌘) is held! Synthesize a clean
+            // release after 65ms (and on ⌘ release) so ⌘+Space, ⌘+C, ⌘+V never leave stuck keys.
+            if nsEvent.modifierFlags.contains(.command) {
+                if isRepeat { return nil }
+                _localCommandTokenCounter &+= 1
+                let token = _localCommandTokenCounter
+                _localCommandKeyTokens[keyCode] = token
+                emitInputEvent(.keyDown(macKeyCode: keyCode, modifiers: modifiers))
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(65)) { [weak self] in
+                    guard let self, self._localCommandKeyTokens[keyCode] == token else { return }
+                    self._localCommandKeyTokens.removeValue(forKey: keyCode)
+                    let liveMods = Self.hidModifiers(fromNSEventFlags: NSEvent.modifierFlags)
+                    self.emitInputEvent(.keyUp(macKeyCode: keyCode, modifiers: liveMods))
+                }
+                return nil
+            }
+
+            emitInputEvent(.keyDown(macKeyCode: keyCode, modifiers: modifiers))
+            return nil
+
+        case .keyUp:
+            let keyCode = nsEvent.keyCode
+            _localCommandKeyTokens.removeValue(forKey: keyCode)
+            let modifiers = Self.hidModifiers(fromNSEventFlags: nsEvent.modifierFlags)
+            emitInputEvent(.keyUp(macKeyCode: keyCode, modifiers: modifiers))
+            return nil
+
+        case .flagsChanged:
+            let keyCode = nsEvent.keyCode
+            if keyCode == Self.capsLockKeyCode {
+                handleCapsLockFlagEvent()
+                return nil
+            }
+            if keyCode == Self.functionGlobeKeyCode {
+                handleFunctionGlobeFlagEvent(isDown: nsEvent.modifierFlags.contains(.function))
+                return nil
+            }
+            let modifiers = Self.hidModifiers(fromNSEventFlags: nsEvent.modifierFlags)
+            if !nsEvent.modifierFlags.contains(.command), !_localCommandKeyTokens.isEmpty {
+                let pendingKeys = Array(_localCommandKeyTokens.keys)
+                _localCommandKeyTokens.removeAll()
+                for pendingKey in pendingKeys {
+                    emitInputEvent(.keyUp(macKeyCode: pendingKey, modifiers: modifiers))
+                }
+            }
+            emitInputEvent(.flagsChanged(modifiers: modifiers))
+            return nil
+
+        case .systemDefined:
+            if let (usage, isDown) = Self.extractMediaConsumerEvent(fromNSEvent: nsEvent) {
+                emitInputEvent(.consumerKey(usage: usage, isDown: isDown))
+                return nil
+            }
+            return nsEvent
+
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let dx = Double(nsEvent.deltaX)
+            let dy = Double(nsEvent.deltaY)
+            let liveCG = Self.currentCGMouseLocation()
+            if (dx != 0 || dy != 0), filterWarpAndKeepCursorPinned(liveLocation: liveCG, dx: dx, dy: dy) {
+                emitInputEvent(.mouseMove(dx: dx, dy: dy))
+            }
+            return nil
+
+        case .leftMouseDown:
+            // If cursor is not locked, allow clicking btScreen's own UI buttons; when locked, forward to iPhone.
+            let locked = stateLock.withLock { _cursorDisassociated }
+            guard locked else { return nsEvent }
+            emitInputEvent(.mouseButton(button: .left, isDown: true))
+            return nil
+
+        case .leftMouseUp:
+            let locked = stateLock.withLock { _cursorDisassociated }
+            guard locked else { return nsEvent }
+            emitInputEvent(.mouseButton(button: .left, isDown: false))
+            return nil
+
+        case .rightMouseDown:
+            emitInputEvent(.mouseButton(button: .right, isDown: true))
+            return nil
+
+        case .rightMouseUp:
+            emitInputEvent(.mouseButton(button: .right, isDown: false))
+            return nil
+
+        case .otherMouseDown, .otherMouseUp:
+            if nsEvent.buttonNumber == 2 {
+                emitInputEvent(.mouseButton(button: .middle, isDown: nsEvent.type == .otherMouseDown))
+            }
+            return nil
+
+        case .scrollWheel:
+            let isContinuous = nsEvent.hasPreciseScrollingDeltas
+            let dx = Double(nsEvent.scrollingDeltaX)
+            let dy = Double(nsEvent.scrollingDeltaY)
+            if dx != 0 || dy != 0 {
+                emitInputEvent(.scroll(deltaX: dx, deltaY: dy, isContinuous: isContinuous))
+            }
+            return nil
+
+        default:
+            return nsEvent
+        }
+    }
+
+    // MARK: - Event Tap Setup
+
+    private static func createEventTap(userInfo: UnsafeMutableRawPointer) -> CFMachPort? {
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon = refcon else {
+                return Unmanaged.passUnretained(event)
+            }
+            let box = Unmanaged<TapCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
+            guard let engine = box.engine else {
+                return Unmanaged.passUnretained(event)
+            }
+            return engine.handleTapEvent(type: type, event: event)
+        }
+
+        // IMPORTANT: Prefer `.cgSessionEventTap`! On macOS, `.cgSessionEventTap` delivers BOTH keyboard
+        // and mouse events when Accessibility (`AXIsProcessTrusted`) is granted, whereas `.cghidEventTap`
+        // silently filters out ALL keyboard events if Input Monitoring (`kTCCServiceListenEvent`) is off.
+        if let sessionTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: monitoredEventMask,
+            callback: callback,
+            userInfo: userInfo
+        ) {
+            return sessionTap
+        }
+
+        return CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: monitoredEventMask,
+            callback: callback,
+            userInfo: userInfo
+        )
+    }
+
+    // MARK: - Event Handling (Runs on Tap Background Thread)
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let tap = stateLock.withLock { _eventTap }
+            if let tap = tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown {
+            if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticCmdTabUserData {
+                return Unmanaged.passUnretained(event)
+            }
+
+            let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let modifiers = Self.hidModifiers(from: event.flags)
+            let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            let (matchedHotkey, toggleCallback, matchedSwitch, switchCallback, capturing, cmdTabPassThrough) = stateLock.withLock {
+                () -> (Bool, (() -> Void)?, Bool, (() -> Void)?, Bool, Bool) in
+                let mToggle = _hotkey.matches(keyCode: keyCode, modifiers: modifiers)
+                let mSwitch = _switchDeviceHotkey.matches(keyCode: keyCode, modifiers: modifiers)
+                return (
+                    mToggle,
+                    mToggle ? _onToggleHotkeyPressed : nil,
+                    mSwitch,
+                    mSwitch ? _onSwitchDeviceHotkeyPressed : nil,
+                    _isCapturing,
+                    _enableCmdTabPassThrough
+                )
+            }
+
+            if matchedHotkey {
+                if !isAutoRepeat, let toggleCallback = toggleCallback {
+                    eventDispatchQueue.async {
+                        toggleCallback()
+                    }
+                }
+                return nil
+            }
+
+            if matchedSwitch {
+                // While capturing OR when >=2 devices are connected, allow instant ⌃⌥⌘Tab primary device switch!
+                if capturing {
+                    if !isAutoRepeat, let switchCallback = switchCallback {
+                        eventDispatchQueue.async {
+                            switchCallback()
+                        }
+                    }
+                    return nil
+                }
+                if !isAutoRepeat, let switchCallback = switchCallback {
+                    eventDispatchQueue.async {
+                        switchCallback()
+                    }
+                    return nil
+                }
+            }
+
+            guard capturing else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            stateLock.withLock { _fnKeyDownSolo = false }
+
+            if cmdTabPassThrough && Self.isCmdTabChord(keyCode: keyCode, modifiers: modifiers) {
+                if isAutoRepeat { return nil }
+                let hasShift = modifiers.contains(.leftShift) || modifiers.contains(.rightShift)
+                triggerCmdTabPassThroughExit(hasShift: hasShift)
+                return nil
+            }
+
+            if keyCode == Self.escapeKeyCode && !isAutoRepeat {
+                if checkAndTriggerTripleEscapeExit() {
+                    return nil
+                }
+            }
+
+            emitInputEvent(.keyDown(macKeyCode: keyCode, modifiers: modifiers))
+            return nil
+        }
+
+        if type == .keyUp && event.getIntegerValueField(.eventSourceUserData) == Self.syntheticCmdTabUserData {
+            return Unmanaged.passUnretained(event)
+        }
+
+        var uncapturedMoveCallback: ((_ location: CGPoint, _ dx: Double, _ dy: Double, _ isLeftDragging: Bool) -> Void)?
+        var uncapturedLeftUpCallback: ((_ location: CGPoint) -> Void)?
+        let capturing: Bool = stateLock.withLock {
+            if _isCapturing {
+                return true
+            }
+            if type == .mouseMoved || type == .leftMouseDragged {
+                uncapturedMoveCallback = _onUncapturedMouseMoved
+            } else if type == .leftMouseUp {
+                uncapturedLeftUpCallback = _onUncapturedLeftMouseUp
+            }
+            return false
+        }
+        guard capturing else {
+            if let uncapturedMoveCallback {
+                let location = event.location
+                let dx = event.getDoubleValueField(.mouseEventDeltaX)
+                let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                let isDragging = (type == .leftMouseDragged)
+                eventDispatchQueue.async {
+                    uncapturedMoveCallback(location, dx, dy, isDragging)
+                }
+            } else if let uncapturedLeftUpCallback {
+                let location = event.location
+                eventDispatchQueue.async {
+                    uncapturedLeftUpCallback(location)
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        switch type {
+        case .keyUp:
+            let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let modifiers = Self.hidModifiers(from: event.flags)
+            emitInputEvent(.keyUp(macKeyCode: keyCode, modifiers: modifiers))
+            return nil
+
+        case .flagsChanged:
+            let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+
+            if keyCode == Self.capsLockKeyCode {
+                handleCapsLockFlagEvent()
+                return nil
+            }
+
+            if keyCode == Self.functionGlobeKeyCode {
+                handleFunctionGlobeFlagEvent(isDown: flags.contains(.maskSecondaryFn))
+                return nil
+            }
+
+            let modifiers = Self.hidModifiers(from: flags)
+            emitInputEvent(.flagsChanged(modifiers: modifiers))
+            return nil
+
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let dx = event.getDoubleValueField(.mouseEventDeltaX)
+            let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            if (dx != 0 || dy != 0), filterWarpAndKeepCursorPinned(liveLocation: event.location, dx: dx, dy: dy) {
+                emitInputEvent(.mouseMove(dx: dx, dy: dy))
+            }
+            return nil
+
+        case .leftMouseDown:
+            emitInputEvent(.mouseButton(button: .left, isDown: true))
+            return nil
+
+        case .leftMouseUp:
+            emitInputEvent(.mouseButton(button: .left, isDown: false))
+            return nil
+
+        case .rightMouseDown:
+            emitInputEvent(.mouseButton(button: .right, isDown: true))
+            return nil
+
+        case .rightMouseUp:
+            emitInputEvent(.mouseButton(button: .right, isDown: false))
+            return nil
+
+        case .otherMouseDown, .otherMouseUp:
+            let buttonNumber = event.getIntegerValueField(.mouseEventButtonNumber)
+            if buttonNumber == 2 {
+                emitInputEvent(.mouseButton(button: .middle, isDown: type == .otherMouseDown))
+            }
+            return nil
+
+        case .scrollWheel:
+            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let dx: Double
+            let dy: Double
+            if isContinuous {
+                dy = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+                dx = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
+            } else {
+                dy = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+                dx = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
+            }
+            if dx != 0 || dy != 0 {
+                emitInputEvent(.scroll(deltaX: dx, deltaY: dy, isContinuous: isContinuous))
+            }
+            return nil
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func handleCapsLockFlagEvent() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldEmit: Bool = stateLock.withLock {
+            guard now - _lastCapsLockTimestamp > Self.capsLockDebounceSeconds else { return false }
+            _lastCapsLockTimestamp = now
+            return true
+        }
+        if shouldEmit {
+            emitInputEvent(.capsLockToggle)
+        }
+    }
+
+    private func handleFunctionGlobeFlagEvent(isDown: Bool) {
+        let shouldTriggerSwitch: Bool = stateLock.withLock {
+            if isDown {
+                _fnKeyDownSolo = true
+                return false
+            } else {
+                let wasSolo = _fnKeyDownSolo
+                _fnKeyDownSolo = false
+                return wasSolo
+            }
+        }
+        if shouldTriggerSwitch {
+            // Emit universal ⌃+Space input-method switch chord over HID Keyboard channel.
+            emitInputEvent(.capsLockToggle)
+        }
+    }
+
+    private func checkAndTriggerTripleEscapeExit() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        var triggered = false
+        var stateCallback: ((Bool, CaptureExitReason?) -> Void)?
+
+        var restoreOrigin: CGPoint?
+        stateLock.withLock {
+            guard _isCapturing && _enableTripleEsc else { return }
+            _escTimestamps.removeAll { now - $0 > Self.tripleEscapeWindowSeconds }
+            _escTimestamps.append(now)
+
+            if _escTimestamps.count >= 3 {
+                _escTimestamps.removeAll()
+                _isCapturing = false
+                _cursorDisassociated = false
+                _fnKeyDownSolo = false
+                restoreOrigin = _preCaptureCursorOrigin
+                _preCaptureCursorOrigin = nil
+                _parkedCursorPoint = nil
+                triggered = true
+                stateCallback = _onCaptureStateChanged
+            }
+        }
+
+        if triggered {
+            releaseHardwareCursorLock(warpTo: restoreOrigin)
+            runOnMain { [weak self] in
+                self?.applyMainThreadCaptureHooks(enabled: false, reason: .tripleEscape)
+            }
+            if let callback = stateCallback {
+                eventDispatchQueue.async {
+                    callback(false, .tripleEscape)
+                }
+            }
+        }
+
+        return triggered
+    }
+
+    private func emitInputEvent(_ inputEvent: CapturedInputEvent) {
+        let callback = stateLock.withLock { _onInputEvent }
+        guard let callback = callback else { return }
+        eventDispatchQueue.async {
+            callback(inputEvent)
+        }
+    }
+
+    private static func extractMediaConsumerEvent(fromNSEvent nsEvent: NSEvent) -> (usage: UInt16, isDown: Bool)? {
+        guard nsEvent.type == .systemDefined,
+              nsEvent.subtype.rawValue == 8 // NX_SUBTYPE_AUX_CONTROL_BUTTONS
+        else {
+            return nil
+        }
+        let data1 = nsEvent.data1
+        let keyCode = (data1 & 0xFFFF0000) >> 16
+        let keyFlags = data1 & 0x0000FFFF
+        let keyState = (keyFlags & 0xFF00) >> 8
+        let isRepeat = (keyFlags & 0x0001) != 0
+
+        guard keyState == 0x0A || keyState == 0x0B else { return nil }
+        if isRepeat && keyState == 0x0A { return nil }
+        let isDown = (keyState == 0x0A)
+
+        let usage: UInt16
+        switch keyCode {
+        case 0:       usage = 0x00E9 // Volume Increment
+        case 1:       usage = 0x00EA // Volume Decrement
+        case 7:       usage = 0x00E2 // Mute
+        case 16:      usage = 0x00CD // Play/Pause
+        case 17, 19:  usage = 0x00B5 // Scan Next Track
+        case 18, 20:  usage = 0x00B6 // Scan Previous Track
+        default:      return nil
+        }
+        return (usage, isDown)
+    }
+
+    // MARK: - Modifier Translation
+
+    private static func hidModifiers(from flags: CGEventFlags) -> HIDModifiers {
+        hidModifiers(rawBits: flags.rawValue,
+                     hasControl: flags.contains(.maskControl),
+                     hasShift: flags.contains(.maskShift),
+                     hasAlt: flags.contains(.maskAlternate),
+                     hasCommand: flags.contains(.maskCommand))
+    }
+
+    private static func hidModifiers(fromNSEventFlags flags: NSEvent.ModifierFlags) -> HIDModifiers {
+        hidModifiers(rawBits: UInt64(flags.rawValue),
+                     hasControl: flags.contains(.control),
+                     hasShift: flags.contains(.shift),
+                     hasAlt: flags.contains(.option),
+                     hasCommand: flags.contains(.command))
+    }
+
+    private static func hidModifiers(
+        rawBits: UInt64,
+        hasControl: Bool,
+        hasShift: Bool,
+        hasAlt: Bool,
+        hasCommand: Bool
+    ) -> HIDModifiers {
+        var modifiers: HIDModifiers = []
+
+        if hasControl {
+            let left = (rawBits & deviceLeftControlMask) != 0
+            let right = (rawBits & deviceRightControlMask) != 0
+            if left { modifiers.insert(.leftControl) }
+            if right { modifiers.insert(.rightControl) }
+            if !left && !right { modifiers.insert(.leftControl) }
+        }
+
+        if hasShift {
+            let left = (rawBits & deviceLeftShiftMask) != 0
+            let right = (rawBits & deviceRightShiftMask) != 0
+            if left { modifiers.insert(.leftShift) }
+            if right { modifiers.insert(.rightShift) }
+            if !left && !right { modifiers.insert(.leftShift) }
+        }
+
+        if hasAlt {
+            let left = (rawBits & deviceLeftAltMask) != 0
+            let right = (rawBits & deviceRightAltMask) != 0
+            if left { modifiers.insert(.leftAlt) }
+            if right { modifiers.insert(.rightAlt) }
+            if !left && !right { modifiers.insert(.leftAlt) }
+        }
+
+        if hasCommand {
+            let left = (rawBits & deviceLeftCommandMask) != 0
+            let right = (rawBits & deviceRightCommandMask) != 0
+            if left { modifiers.insert(.leftGUI) }
+            if right { modifiers.insert(.rightGUI) }
+            if !left && !right { modifiers.insert(.leftGUI) }
+        }
+
+        return modifiers
+    }
+
+    // MARK: - System Sleep / Screen Lock Safety Listeners
+
+    private func installSystemSafetyObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let workspaceNotifications: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ]
+
+        for name in workspaceNotifications {
+            let token = workspaceCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                if self.isCapturing {
+                    self.setCapturing(false, reason: .systemSleepOrLock)
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
+        let screenLockToken = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            if self.isCapturing {
+                self.setCapturing(false, reason: .systemSleepOrLock)
+            }
+        }
+        distributedObservers.append(screenLockToken)
+    }
+
+    private func removeSystemSafetyObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers {
+            workspaceCenter.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
+
+        let distributedCenter = DistributedNotificationCenter.default()
+        for token in distributedObservers {
+            distributedCenter.removeObserver(token)
+        }
+        distributedObservers.removeAll()
+    }
+}
