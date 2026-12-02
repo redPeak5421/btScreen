@@ -47,7 +47,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     }
 
     /// Transparent full-screen shield view that owns the macOS WindowServer cursor rectangle while
-    /// capturing, guaranteeing a 0-alpha invisible cursor sprite even across app-activation transitions.
+    /// capturing, guaranteeing an invisible cursor sprite even across app-activation transitions.
     private final class CaptureShieldView: NSView {
         static let invisibleCursor: NSCursor = {
             let size = NSSize(width: 16, height: 16)
@@ -66,6 +66,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             ) {
                 if let ptr = rep.bitmapData {
                     memset(ptr, 0, 16 * 16 * 4)
+                    // Set a single 1/255 alpha pixel (0.39% opacity — completely invisible to the eye)
+                    // so Apple Silicon WindowServer never rejects the cursor bitmap as empty/blank.
+                    ptr[3] = 1
                 }
                 image.addRepresentation(rep)
             }
@@ -102,6 +105,14 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             Self.invisibleCursor.set()
         }
 
+        override func mouseEntered(with event: NSEvent) {
+            Self.invisibleCursor.set()
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            Self.invisibleCursor.set()
+        }
+
         override func keyDown(with event: NSEvent) {}
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -128,6 +139,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private static let tripleEscapeWindowSeconds: TimeInterval = 1.2
     private static let capsLockDebounceSeconds: TimeInterval = 0.16
     private static let syntheticCmdTabUserData: Int64 = 0x4254_5343_5254_4142 // "BTSCRTAB"
+    private static let syntheticCursorSyncUserData: Int64 = 0x4254_5343_5243_5552 // "BTSCRCUR"
 
     // Device-dependent modifier masks from <IOKit/hidsystem/IOLLEvent.h>
     private static let deviceLeftControlMask: UInt64  = 0x0000_0001
@@ -178,8 +190,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private var _isCapturing: Bool = false
     private var _lockCursorWhileCapturing: Bool
     private var _cursorDisassociated: Bool = false
-    private var _cursorHiddenByEngine: Bool = false // Protected by `cursorLock` (strictly 1-for-1 balanced)
-    private var _appKitCursorHidden: Bool = false   // Protected by `cursorLock` (main-thread NSCursor hide/unhide)
+    private var _cgCursorHideCount: Int = 0         // Protected by `cursorLock` (strictly balanced on exit)
+    private var _appKitCursorHideCount: Int = 0     // Protected by `cursorLock` (main-thread NSCursor hide/unhide)
+    private var _lastVisibilityRecheckUptime: TimeInterval = 0
     private var _preCaptureCursorOrigin: CGPoint?
     private var _parkedCursorPoint: CGPoint?
     private var _lastWarpUptime: TimeInterval = 0
@@ -592,10 +605,16 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         return CGPoint(x: bounds.midX, y: bounds.midY)
     }
 
-    /// Computes a safe interior point at least 72pt away from all display edges so the parked cursor
-    /// can never trigger Mac Dock auto-show, Stage Manager, Menu Bar, or Hot Corners while capturing.
+    /// Computes a safe interior point at least 72pt away from display edges on the active display containing `point`
+    /// so the parked cursor never triggers Mac Dock auto-show, Stage Manager, Menu Bar, or Hot Corners while capturing.
     private static func safeInteriorParkPoint(near point: CGPoint) -> CGPoint {
-        let bounds = CGDisplayBounds(CGMainDisplayID())
+        var displayID: CGDirectDisplayID = CGMainDisplayID()
+        var matchCount: UInt32 = 0
+        var matchedDisplay: CGDirectDisplayID = 0
+        if CGGetDisplaysWithPoint(point, 1, &matchedDisplay, &matchCount) == .success, matchCount > 0 {
+            displayID = matchedDisplay
+        }
+        let bounds = CGDisplayBounds(displayID)
         let margin: CGFloat = 72.0
         let minX = bounds.minX + min(margin, bounds.width * 0.25)
         let maxX = bounds.maxX - min(margin, bounds.width * 0.25)
@@ -646,11 +665,13 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         setCursorHidden(false)
     }
 
-    /// Checks whether a mouse move delta is a synthetic jump injected by `CGWarpMouseCursorPosition`
-    /// and re-pins the hardware cursor if `WindowServer` ever reset disassociation.
+    /// Checks whether a mouse move delta is a synthetic jump injected by `CGWarpMouseCursorPosition`,
+    /// re-pins the hardware cursor if `WindowServer` ever reset disassociation, and re-hides the cursor
+    /// if `CGCursorIsVisible()` reports that macOS made the cursor visible mid-capture.
     private func filterWarpAndKeepCursorPinned(liveLocation: CGPoint?, dx: Double, dy: Double) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         var needsRepinTo: CGPoint?
+        var needsVisibilityRepair = false
         var isSyntheticWarpJump = false
 
         stateLock.withLock {
@@ -669,11 +690,16 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
             if let liveLocation, let parked = _parkedCursorPoint {
                 let drift = hypot(liveLocation.x - parked.x, liveLocation.y - parked.y)
-                if drift > 10.0 {
+                if drift > 6.0 {
                     _lastWarpUptime = now
                     _lastWarpVector = CGPoint(x: parked.x - liveLocation.x, y: parked.y - liveLocation.y)
                     needsRepinTo = parked
                 }
+            }
+
+            if now - _lastVisibilityRecheckUptime >= 0.25 {
+                _lastVisibilityRecheckUptime = now
+                needsVisibilityRepair = true
             }
         }
 
@@ -683,6 +709,30 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
             CGWarpMouseCursorPosition(target)
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            needsVisibilityRepair = true
+        }
+
+        if needsVisibilityRepair {
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let stillLocked = self.stateLock.withLock { self._isCapturing && self._lockCursorWhileCapturing }
+                guard stillLocked else { return }
+                if !NSApplication.shared.isActive {
+                    self.forceActivateCaptureProcess()
+                }
+                if let win = self._captureFocusWindow {
+                    if !win.isKeyWindow {
+                        win.orderFrontRegardless()
+                        win.makeKeyAndOrderFront(nil)
+                    }
+                    if let shield = win.contentView {
+                        win.invalidateCursorRects(for: shield)
+                    }
+                }
+                self.setCursorHidden(true)
+                self.enforceMainThreadCursorInvisible(true)
+            }
         }
 
         return !isSyntheticWarpJump
@@ -690,14 +740,35 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
     private func setCursorHidden(_ shouldHide: Bool) {
         cursorLock.withLock {
-            if shouldHide && !_cursorHiddenByEngine {
-                _ = CGDisplayHideCursor(CGMainDisplayID())
-                _cursorHiddenByEngine = true
-            } else if !shouldHide && _cursorHiddenByEngine {
-                _cursorHiddenByEngine = false
-                _ = CGDisplayShowCursor(CGMainDisplayID())
+            if shouldHide {
+                if _cgCursorHideCount == 0 {
+                    if CGDisplayHideCursor(CGMainDisplayID()) == .success {
+                        _cgCursorHideCount = 1
+                    }
+                }
+            } else {
+                while _cgCursorHideCount > 0 {
+                    _ = CGDisplayShowCursor(CGMainDisplayID())
+                    _cgCursorHideCount -= 1
+                }
             }
         }
+    }
+
+    private func postSyntheticCursorSyncAtParkedPoint() {
+        let parked = stateLock.withLock { _parkedCursorPoint } ?? Self.currentCGMouseLocation()
+        guard let moveEvent = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: parked,
+            mouseButton: .left
+        ) else {
+            return
+        }
+        moveEvent.setIntegerValueField(.mouseEventDeltaX, value: 0)
+        moveEvent.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        moveEvent.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCursorSyncUserData)
+        moveEvent.post(tap: .cgSessionEventTap)
     }
 
     private func enforceMainThreadCursorInvisible(_ invisible: Bool) {
@@ -709,15 +780,15 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
         cursorLock.withLock {
             if invisible {
-                if !_appKitCursorHidden {
+                if NSApplication.shared.isActive && _appKitCursorHideCount == 0 {
                     NSCursor.hide()
-                    _appKitCursorHidden = true
+                    _appKitCursorHideCount = 1
                 }
                 CaptureShieldView.invisibleCursor.set()
             } else {
-                if _appKitCursorHidden {
+                while _appKitCursorHideCount > 0 {
                     NSCursor.unhide()
-                    _appKitCursorHidden = false
+                    _appKitCursorHideCount -= 1
                 }
                 NSCursor.arrow.set()
             }
@@ -774,6 +845,21 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
     }
 
+    private func forceActivateCaptureProcess() {
+        if NSApplication.shared.activationPolicy() != .regular {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
+        // On macOS 14+, `NSApp.activate()` enforces Cooperative Activation and is silently ignored
+        // when the user was just typing/clicking in another app (e.g. Chrome/WeChat) before sliding
+        // across the screen edge. Setting `kAXFrontmostAttribute` via our trusted Accessibility
+        // permission unconditionally activates `btScreen` in WindowServer so cursor hiding always succeeds.
+        if AXIsProcessTrusted() {
+            let selfAX = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+            _ = AXUIElementSetAttributeValue(selfAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        NSApplication.shared.activate()
+    }
+
     private func applyMainThreadCaptureHooks(enabled: Bool, reason: CaptureExitReason? = nil) {
         if enabled {
             if let front = NSWorkspace.shared.frontmostApplication,
@@ -785,7 +871,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
             let shouldLockCursor = stateLock.withLock { _lockCursorWhileCapturing }
             let focusWindow = ensureCaptureFocusWindow(lockCursor: shouldLockCursor)
-            NSApplication.shared.activate()
+            forceActivateCaptureProcess()
+            focusWindow.orderFrontRegardless()
             focusWindow.makeKeyAndOrderFront(nil)
             if let shield = focusWindow.contentView {
                 focusWindow.makeFirstResponder(shield)
@@ -801,18 +888,29 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             if shouldLockCursor {
                 enforceMainThreadCursorInvisible(true)
                 engageHardwareCursorLock()
-                // macOS `NSApp.activate()` transitions asynchronously in WindowServer and resets
-                // cursor association/visibility on completion; re-assert on settle ticks as well.
-                for delayMs in [35, 110] {
+                postSyntheticCursorSyncAtParkedPoint()
+                // macOS app activation & Space/MenuBar transitions complete asynchronously in WindowServer;
+                // re-assert activation + cursor lock + shield cursor sync across settle ticks.
+                for delayMs in [25, 75, 160, 300] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
                         guard let self else { return }
                         let activeLock = self.stateLock.withLock { self._isCapturing && self._lockCursorWhileCapturing }
                         guard activeLock else { return }
+                        if !NSApplication.shared.isActive {
+                            self.forceActivateCaptureProcess()
+                        }
+                        if let win = self._captureFocusWindow {
+                            if !win.isKeyWindow {
+                                win.orderFrontRegardless()
+                                win.makeKeyAndOrderFront(nil)
+                            }
+                            if let shield = win.contentView {
+                                win.invalidateCursorRects(for: shield)
+                            }
+                        }
                         self.enforceMainThreadCursorInvisible(true)
                         self.engageHardwareCursorLock()
-                        if let win = self._captureFocusWindow, let shield = win.contentView {
-                            win.invalidateCursorRects(for: shield)
-                        }
+                        self.postSyntheticCursorSyncAtParkedPoint()
                     }
                 }
             }
@@ -854,7 +952,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             backing: .buffered,
             defer: false
         )
-        win.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+        // Sit above Dock, StatusBar, and closing MenuBarExtra popovers so CaptureShieldView always owns cursor hit-testing.
+        win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
         win.isOpaque = false
         win.hasShadow = false
         win.hidesOnDeactivate = false
@@ -932,7 +1031,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                 self.setCapturing(false, reason: .permissionRevoked)
             } else if cursorLocked {
                 // Keep btScreen frontmost while cursor is locked so symbolic hotkeys (⌘⇧3/4) and cursor shield stay active.
-                NSApplication.shared.activate()
+                self.forceActivateCaptureProcess()
+                self._captureFocusWindow?.orderFrontRegardless()
                 self._captureFocusWindow?.makeKeyAndOrderFront(nil)
             }
         }
@@ -1089,6 +1189,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return nsEvent
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if nsEvent.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.syntheticCursorSyncUserData {
+                return nsEvent
+            }
             let dx = Double(nsEvent.deltaX)
             let dy = Double(nsEvent.deltaY)
             let liveCG = Self.currentCGMouseLocation()
@@ -1264,6 +1367,11 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return Unmanaged.passUnretained(event)
         }
 
+        if (type == .mouseMoved || type == .leftMouseDragged)
+            && event.getIntegerValueField(.eventSourceUserData) == Self.syntheticCursorSyncUserData {
+            return Unmanaged.passUnretained(event)
+        }
+
         var uncapturedMoveCallback: ((_ location: CGPoint, _ dx: Double, _ dy: Double, _ isLeftDragging: Bool) -> Void)?
         var uncapturedLeftUpCallback: ((_ location: CGPoint) -> Void)?
         let capturing: Bool = stateLock.withLock {
@@ -1321,6 +1429,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return nil
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticCursorSyncUserData {
+                return Unmanaged.passUnretained(event)
+            }
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
             if (dx != 0 || dy != 0), filterWarpAndKeepCursorPinned(liveLocation: event.location, dx: dx, dy: dy) {

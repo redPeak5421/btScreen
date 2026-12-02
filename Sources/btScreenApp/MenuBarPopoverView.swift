@@ -72,6 +72,9 @@ public struct MenuBarPopoverView: View {
         Group {
             if viewModel.canStartCapture {
                 Button {
+                    if !viewModel.isCapturing {
+                        NSApplication.shared.keyWindow?.orderOut(nil)
+                    }
                     viewModel.toggleCapture()
                 } label: {
                     HStack(spacing: 6) {

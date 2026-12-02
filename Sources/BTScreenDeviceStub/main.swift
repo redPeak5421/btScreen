@@ -240,6 +240,11 @@ final class StubApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         lastActivationNotificationUptime = now
 
+        if let hostApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.btscreen.app")
+            .first(where: { !$0.isTerminated }) {
+            NSApplication.shared.yieldActivation(to: hostApp)
+        }
+
         DistributedNotificationCenter.default().postNotificationName(
             NSNotification.Name(DeviceStubIPC.stubActivatedNotification),
             object: nil,

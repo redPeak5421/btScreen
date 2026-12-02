@@ -199,7 +199,7 @@ public final class CaptureHUDController {
             backing: .buffered,
             defer: false
         )
-        newPanel.level = .statusBar
+        newPanel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = false
