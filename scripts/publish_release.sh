@@ -7,11 +7,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$ROOT_DIR/build/dist"
 
-VERSION="${1:-${APP_VERSION:-1.3.2}}"
+VERSION="${1:-${APP_VERSION:-1.3.3}}"
 VERSION="${VERSION#v}"
 VERSION="${VERSION#V}"
 TAG="v${VERSION}"
-BUILD_NUM="${BUILD_NUMBER:-6}"
+BUILD_NUM="${BUILD_NUMBER:-7}"
 REPO="${GITHUB_REPO:-redPeak5421/btScreen}"
 NOTES_FILE="${RELEASE_NOTES_FILE:-}"
 
