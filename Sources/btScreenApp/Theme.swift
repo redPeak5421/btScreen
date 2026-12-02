@@ -32,19 +32,44 @@ public enum BTScreenTheme {
     )
 
     // Unified layout geometry
-    public static let sidebarWidth: CGFloat = 184
-    public static let pagePadding: CGFloat = 20
-    public static let sectionSpacing: CGFloat = 14
-    public static let cardPadding: CGFloat = 16
+    public static let sidebarWidth: CGFloat = 168
+    public static let pagePadding: CGFloat = 16
+    public static let sectionSpacing: CGFloat = 10
+    public static let cardPadding: CGFloat = 13
     public static let cardCornerRadius: CGFloat = 12
     public static let tileCornerRadius: CGFloat = 9
 
     // Unified control heights
-    public static let pageHeaderHeight: CGFloat = 32
-    public static let buttonHeight: CGFloat = 34
-    public static let compactButtonHeight: CGFloat = 28
+    public static let pageHeaderHeight: CGFloat = 28
+    public static let buttonHeight: CGFloat = 32
+    public static let compactButtonHeight: CGFloat = 26
     public static let badgeHeight: CGFloat = 22
-    public static let rowHeight: CGFloat = 46
+    public static let rowHeight: CGFloat = 38
+}
+
+// MARK: - Zero-Redundant-Scrollbar Page Container
+
+/// Renders page content directly without an `NSScrollView` whenever it fits the window height
+/// (preventing legacy mouse scrollbar tracks), and automatically enables vertical scrolling only when overflow occurs.
+public struct AdaptivePageContainer<Content: View>: View {
+    @ViewBuilder public let content: () -> Content
+
+    public init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    public var body: some View {
+        ViewThatFits(in: .vertical) {
+            content()
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
 }
 
 // MARK: - Unified Page Header

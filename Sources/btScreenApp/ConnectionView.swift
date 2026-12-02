@@ -24,7 +24,7 @@ public struct ConnectionView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        AdaptivePageContainer {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
                 PageHeaderView(title: "设备连接") {
                     if viewModel.connectionState.isConnected {
@@ -48,10 +48,12 @@ public struct ConnectionView: View {
                 heroControlCard
 
                 DisplayCanvasView(
-                    macScreenAspect: viewModel.macScreenAspectRatio,
+                    macScreenSize: viewModel.macScreenLogicalSize,
+                    macPhysicalSizeMM: viewModel.macScreenPhysicalSizeMM,
                     devices: viewModel.canvasDeviceItems,
                     activeDeviceID: viewModel.isCapturing ? viewModel.resolvedPrimaryDeviceID : nil,
                     activeNormalizedCursor: viewModel.activeNormalizedShadowCursor,
+                    liveMacNormalizedCursor: viewModel.liveMacNormalizedCursor,
                     enableEdgeTransition: $viewModel.settings.enableEdgeTransition,
                     enableCmdTabDeviceApps: $viewModel.settings.enableCmdTabDeviceApps,
                     onUpdatePlacement: { deviceID, placement in
@@ -59,6 +61,9 @@ public struct ConnectionView: View {
                     },
                     onSelectPrimary: { deviceID in
                         viewModel.selectPrimaryDevice(deviceID)
+                    },
+                    onRefreshMacCursor: {
+                        viewModel.refreshLiveMacCursorIfVisible()
                     }
                 )
 
@@ -78,12 +83,12 @@ public struct ConnectionView: View {
     private var permissionAttentionBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 15))
+                .font(.system(size: 14))
                 .foregroundStyle(BTScreenTheme.warningAmber)
 
-            Text("请开启「辅助功能」权限（更新软件后把开关重开一次即可），以启用全局快捷键与滑屏控制")
-                .font(.system(size: 12, weight: .medium))
-                .lineLimit(2)
+            Text("请开启「辅助功能」权限（更新软件后将开关重开一次即可），以启用全局快捷键与滑屏控制")
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
 
             Spacer(minLength: 8)
 
@@ -93,8 +98,8 @@ public struct ConnectionView: View {
             }
             .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .frame(height: 36)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.cardCornerRadius, style: .continuous)
                 .fill(BTScreenTheme.warningAmber.opacity(0.10))
@@ -105,14 +110,19 @@ public struct ConnectionView: View {
         }
     }
 
-    // MARK: - Hero Control Card
+    // MARK: - Compact Horizontal Hero Control Bar
 
     private var heroControlCard: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 14) {
             connectionOrb
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(heroHeadline)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
                     StatusBadgePill(
                         text: heroBadgeText,
                         color: heroAccentColor,
@@ -120,85 +130,78 @@ public struct ConnectionView: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(heroHeadline)
-                        .font(.system(size: 16.5, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                Text(heroSubtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
 
-                    Text(heroSubtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+            Spacer(minLength: 8)
 
-                HStack(spacing: 8) {
-                    if viewModel.canStartCapture {
-                        Button {
-                            viewModel.toggleCapture()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: viewModel.isCapturing ? "stop.circle.fill" : "keyboard.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                Text(viewModel.isCapturing ? "返回电脑" : "开始控制手机")
-                                HotkeyKeycapsView(
-                                    combo: viewModel.settings.toggleHotkey,
-                                    style: .accent,
-                                    compact: true
-                                )
-                            }
+            HStack(spacing: 7) {
+                if viewModel.canStartCapture {
+                    Button {
+                        viewModel.toggleCapture()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: viewModel.isCapturing ? "stop.circle.fill" : "keyboard.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text(viewModel.isCapturing ? "返回电脑" : "控制手机")
+                            HotkeyKeycapsView(
+                                combo: viewModel.settings.toggleHotkey,
+                                style: .accent,
+                                compact: true
+                            )
                         }
-                        .buttonStyle(TactilePillButtonStyle(variant: viewModel.isCapturing ? .stop : .capture))
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: viewModel.isCapturing ? .stop : .capture))
 
-                        Button("断开连接") {
-                            viewModel.disconnect()
-                        }
-                        .buttonStyle(TactilePillButtonStyle(variant: .secondary))
-                    } else {
-                        Button {
-                            if viewModel.isAdvertising {
-                                viewModel.stopAdvertising()
-                            } else {
-                                viewModel.startAdvertising()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(
-                                    systemName: viewModel.isAdvertising
-                                        ? "pause.circle"
-                                        : "antenna.radiowaves.left.and.right"
-                                )
-                                Text(viewModel.isAdvertising ? "暂停等待" : "开启手机连接")
-                            }
-                        }
-                        .buttonStyle(TactilePillButtonStyle(variant: viewModel.isAdvertising ? .secondary : .primary))
-
+                    Button("断开") {
+                        viewModel.disconnect()
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                } else {
+                    Button {
                         if viewModel.isAdvertising {
-                            Button("刷新广播") {
-                                viewModel.restartAdvertising()
-                            }
-                            .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                            viewModel.stopAdvertising()
+                        } else {
+                            viewModel.startAdvertising()
                         }
-
-                        if case .error = viewModel.connectionState {
-                            Button("蓝牙权限设置") {
-                                viewModel.openBluetoothSettings()
-                            }
-                            .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(
+                                systemName: viewModel.isAdvertising
+                                    ? "pause.circle"
+                                    : "antenna.radiowaves.left.and.right"
+                            )
+                            Text(viewModel.isAdvertising ? "暂停等待" : "开启手机连接")
                         }
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: viewModel.isAdvertising ? .secondary : .primary))
 
-                        Button("手机设置指南") {
-                            onOpenGuide()
+                    if viewModel.isAdvertising {
+                        Button("刷新") {
+                            viewModel.restartAdvertising()
                         }
                         .buttonStyle(TactilePillButtonStyle(variant: .secondary))
                     }
+
+                    if case .error = viewModel.connectionState {
+                        Button("权限设置") {
+                            viewModel.openBluetoothSettings()
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                    }
+
+                    Button("手机指南") {
+                        onOpenGuide()
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary))
                 }
             }
-
-            Spacer(minLength: 0)
         }
         .glassCard(
-            padding: 18,
+            padding: 13,
             highlighted: isHeroDropTargeted || viewModel.isCapturing || viewModel.connectionState.isConnected,
             accentColor: isHeroDropTargeted ? BTScreenTheme.brandCyan : heroAccentColor
         )
@@ -211,9 +214,9 @@ public struct ConnectionView: View {
         ZStack {
             if viewModel.isCapturing || viewModel.isAdvertising {
                 Circle()
-                    .stroke(heroAccentColor.opacity(0.30), lineWidth: 1.5)
-                    .frame(width: 68, height: 68)
-                    .scaleEffect(animateOrb ? 1.22 : 0.92)
+                    .stroke(heroAccentColor.opacity(0.30), lineWidth: 1.4)
+                    .frame(width: 48, height: 48)
+                    .scaleEffect(animateOrb ? 1.20 : 0.92)
                     .opacity(animateOrb ? 0.0 : 0.80)
                     .animation(
                         .easeOut(duration: 2.0).repeatForever(autoreverses: false),
@@ -223,24 +226,24 @@ public struct ConnectionView: View {
 
             Circle()
                 .fill(heroAccentColor.opacity(0.13))
-                .frame(width: 70, height: 70)
+                .frame(width: 50, height: 50)
 
             Circle()
                 .fill(heroOrbGradient)
-                .frame(width: 54, height: 54)
-                .shadow(color: heroAccentColor.opacity(0.35), radius: 8, x: 0, y: 3)
+                .frame(width: 40, height: 40)
+                .shadow(color: heroAccentColor.opacity(0.32), radius: 6, x: 0, y: 2)
 
             Image(systemName: heroOrbIcon)
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: 16.5, weight: .semibold))
                 .foregroundStyle(.white)
         }
-        .frame(width: 78, height: 78)
+        .frame(width: 52, height: 52)
     }
 
-    // MARK: - Device List Card (Only shown when devices exist)
+    // MARK: - Device List Card
 
     private var deviceListCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 SectionHeaderView(
                     title: "已配对手机",
@@ -255,7 +258,7 @@ public struct ConnectionView: View {
                 }
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 ForEach(viewModel.deviceListEntries) { entry in
                     DeviceListRowView(
                         entry: entry,
@@ -269,7 +272,7 @@ public struct ConnectionView: View {
                 }
             }
         }
-        .glassCard()
+        .glassCard(padding: 12)
     }
 
     private var routingModeSegmentedControl: some View {
@@ -284,8 +287,8 @@ public struct ConnectionView: View {
                     Text(mode.shortTitle)
                         .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? .white : .secondary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
                         .background {
                             if isSelected {
                                 Capsule(style: .continuous)
@@ -296,7 +299,7 @@ public struct ConnectionView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(3)
+        .padding(2.5)
         .background {
             Capsule(style: .continuous)
                 .fill(Color.primary.opacity(0.06))
@@ -353,12 +356,12 @@ public struct ConnectionView: View {
         case .idle:
             return "尚未开启手机连接"
         case .advertising:
-            return "在手机蓝牙点「\(viewModel.hostBluetoothName)」（或「btScreen」）"
+            return "在手机蓝牙点击「\(viewModel.hostBluetoothName)」"
         case .connecting:
             return "正在连接手机…"
         case .connected:
             if viewModel.connectedPeers.count >= 2 {
-                return "已连接 \(viewModel.connectedPeers.count) 台手机 · 当前控制 \(viewModel.activePrimaryAlias)"
+                return "已连接 \(viewModel.connectedPeers.count) 台 · 当前控制 \(viewModel.activePrimaryAlias)"
             }
             return "\(viewModel.activePrimaryAlias) 已就绪"
         case .error:
@@ -368,17 +371,17 @@ public struct ConnectionView: View {
 
     private var heroSubtitle: String {
         if viewModel.isCapturing {
-            return "鼠标往回滑出屏幕边缘，或按 \(viewModel.settings.toggleHotkey.displayString) 即可返回电脑"
+            return "鼠标往回滑出边缘，或按 \(viewModel.settings.toggleHotkey.displayString) 返回电脑"
         }
         switch viewModel.connectionState {
         case .idle:
-            return "点击下方「开启手机连接」，然后在手机「设置 › 蓝牙」最底部点击本机名称连接"
+            return "点右侧开启，在手机「设置 › 蓝牙」底部连接本机"
         case .advertising:
-            return "无需在电脑端搜索手机：请打开手机「设置 › 蓝牙」拉到底部「其他设备」点击连接"
+            return "在手机「设置 › 蓝牙」底部点击本机名称连接"
         case .connecting:
-            return "正在与手机建立连接，请稍候"
+            return "正在与手机建立蓝牙连接，请稍候"
         case .connected:
-            return "把鼠标滑到手机所在屏幕边缘，或点击下方按钮即可控制手机（支持直接拖入文件发送）"
+            return "鼠标滑过下方绿线进入手机，也可直接拖入文件发送"
         case .error(let msg):
             return msg
         }
@@ -469,23 +472,23 @@ private struct DeviceListRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             StatusPulseDot(
                 color: rowDotColor,
                 isPulsing: entry.isConnected && (entry.isPrimary || entry.isReceivingKeyboard),
-                size: 7
+                size: 6.5
             )
-            .frame(width: 14, height: 14)
+            .frame(width: 13, height: 13)
 
             Image(systemName: entry.isConnected ? "iphone.radiowaves.left.and.right" : "iphone")
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(entry.isConnected ? BTScreenTheme.brandSapphire : .secondary)
-                .frame(width: 18)
+                .frame(width: 16)
 
             if isEditingName {
                 TextField("设备名称", text: $draftName)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                     .frame(maxWidth: 180)
                     .onSubmit {
                         commitRename()
@@ -497,7 +500,7 @@ private struct DeviceListRowView: View {
                 .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
             } else {
                 Text(entry.alias)
-                    .font(.system(size: 13, weight: entry.isPrimary ? .semibold : .medium))
+                    .font(.system(size: 12.5, weight: entry.isPrimary ? .semibold : .medium))
                     .foregroundStyle(entry.isConnected ? .primary : .secondary)
                     .lineLimit(1)
 
@@ -511,14 +514,14 @@ private struct DeviceListRowView: View {
                     Button(action: onToggleSync) {
                         HStack(spacing: 4) {
                             Image(systemName: entry.syncEnabled ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(entry.syncEnabled ? BTScreenTheme.captureEmerald : .secondary)
                             Text("同输")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(entry.syncEnabled ? .primary : .secondary)
                         }
                         .padding(.horizontal, 8)
-                        .frame(height: 26)
+                        .frame(height: 24)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(entry.syncEnabled ? BTScreenTheme.captureEmerald.opacity(0.12) : Color.primary.opacity(0.04))
@@ -544,16 +547,16 @@ private struct DeviceListRowView: View {
                     Button("删除记录", role: .destructive, action: onRemove)
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 14))
+                        .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 46)
+        .padding(.horizontal, 11)
+        .frame(height: BTScreenTheme.rowHeight)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(

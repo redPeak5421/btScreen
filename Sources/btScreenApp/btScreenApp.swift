@@ -14,6 +14,10 @@ public final class BTScreenAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Never auto-open the main dashboard window while capturing input for iPhone.
+        if viewModel?.isCapturing == true {
+            return false
+        }
         if !flag {
             openDashboardWindow?()
         }
@@ -39,7 +43,7 @@ public struct BTScreenApp: App {
         Window("btScreen", id: "dashboard") {
             DashboardSceneContainer(viewModel: viewModel, appDelegate: appDelegate)
         }
-        .defaultSize(width: 740, height: 520)
+        .defaultSize(width: 880, height: 600)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {

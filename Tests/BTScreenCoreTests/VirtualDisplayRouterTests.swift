@@ -381,4 +381,83 @@ struct VirtualDisplayRouterTests {
         // 5. Along bottom edge but outside phone-bottom-left's horizontal span (x = 900 > 393) -> nil
         #expect(router.detectEdgeFileDrag(x: 900.0, y: 892.0) == nil)
     }
+
+    // MARK: - 8. True Physical-Millimeter Scaling & Landscape Orientation
+
+    @Test("Physical millimeter scaling maps Mac-to-phone edge span accurately across 16-inch MBP, 27-inch monitor, and landscape mode")
+    func truePhysicalScaleAndLandscapeOrientationRoundTrip() throws {
+        let router = VirtualDisplayRouter(cornerDeadZone: 36.0, enterPushThreshold: 14.0, exitOvershootThreshold: 36.0)
+
+        // 16" MacBook Pro: 1728 × 1117 pt, 344.24 × 222.52 mm (~5.02 pt/mm)
+        let mbpScreen = DisplayRect(x: 0, y: 0, width: 1728, height: 1117)
+        let mbpMM = (width: 344.24, height: 222.52)
+
+        router.configure(
+            macScreen: mbpScreen,
+            macPhysicalSizeMM: mbpMM,
+            devices: [
+                (
+                    id: "iphone-portrait",
+                    alias: "iPhone 17 Pro",
+                    isConnected: true,
+                    placement: DeviceScreenPlacement(anchorID: "mac", edge: .right, offsetRatio: 0.5, preset: .iphone, isLandscape: false)
+                )
+            ]
+        )
+
+        let portraitDisplay = router.deviceDisplays[0]
+        // iPhone physical height 142.2 mm / 222.52 mm ≈ 63.9% of MacBook Pro height (~713.8 pt), NOT 852 pt!
+        #expect(portraitDisplay.frame.height > 700.0 && portraitDisplay.frame.height < 725.0)
+        #expect(portraitDisplay.frame.width > 320.0 && portraitDisplay.frame.width < 340.0)
+        // Internal iOS pointer travel bounds remain exact 393 × 852 logical points!
+        #expect(portraitDisplay.pointerWidth == 393.0)
+        #expect(portraitDisplay.pointerHeight == 852.0)
+
+        // Outside the phone's physical vertical span (e.g. y = 100 < portraitDisplay.frame.minY ≈ 201.6), pushing right must NOT enter phone!
+        #expect(router.processUncapturedMacMouse(x: 1727.5, y: 100.0, dx: 25.0, dy: 0.0, timestamp: 1.0) == .none)
+
+        // At center of Mac right edge (y = 558.5), pushing right enters at 50% of iPhone height (426.0)!
+        let entered = router.processUncapturedMacMouse(x: 1727.5, y: 558.5, dx: 20.0, dy: 0.0, timestamp: 1.1)
+        if case .enterDevice(let devID, let virtX, let virtY, _, _) = entered {
+            #expect(devID == "iphone-portrait")
+            #expect(isApprox(virtX, 12.0))
+            #expect(isApprox(virtY, 426.0, tolerance: 0.5))
+        } else {
+            Issue.record("Expected .enterDevice at centered Mac edge, got \(entered)")
+        }
+        router.exitToMac()
+
+        // 27" External Monitor: 2560 × 1440 pt, 597 × 336 mm (~4.29 pt/mm) -> iPhone height is ~42.3% (~610 pt)
+        let extScreen = DisplayRect(x: 0, y: 0, width: 2560, height: 1440)
+        let extSize = VirtualDisplayRouter.resolveDockedDeviceSizeInMacPoints(
+            macScreen: extScreen,
+            macPhysicalSizeMM: (width: 597.0, height: 336.0),
+            placement: DeviceScreenPlacement(preset: .iphone, isLandscape: false)
+        )
+        #expect(extSize.height / extScreen.height > 0.40 && extSize.height / extScreen.height < 0.45)
+
+        // Landscape mode swaps physical & pointer dimensions cleanly (852 × 393)
+        router.configure(
+            macScreen: mbpScreen,
+            macPhysicalSizeMM: mbpMM,
+            devices: [
+                (
+                    id: "iphone-landscape",
+                    alias: "iPhone 横屏",
+                    isConnected: true,
+                    placement: DeviceScreenPlacement(anchorID: "mac", edge: .bottom, offsetRatio: 0.5, preset: .iphone, isLandscape: true)
+                )
+            ]
+        )
+        let landDisplay = router.deviceDisplays[0]
+        #expect(landDisplay.frame.width > landDisplay.frame.height)
+        #expect(landDisplay.pointerWidth == 852.0)
+        #expect(landDisplay.pointerHeight == 393.0)
+
+        // Verify legacy persisted JSON without `isLandscape` decodes cleanly with `isLandscape == false`
+        let legacyJSON = #"{"anchorID":"mac","edge":"right","offsetRatio":0.25,"preset":"iphone"}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(DeviceScreenPlacement.self, from: legacyJSON)
+        #expect(decoded.isLandscape == false)
+        #expect(decoded.offsetRatio == 0.25)
+    }
 }

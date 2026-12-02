@@ -109,7 +109,7 @@ public struct FileTransferView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        AdaptivePageContainer {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
                 PageHeaderView(title: "文件互传") {
                     StatusBadgePill(
@@ -125,19 +125,26 @@ public struct FileTransferView: View {
             }
             .padding(BTScreenTheme.pagePadding)
         }
+        .onChange(of: state.isCompleted) { _, completed in
+            if completed && isSetupCardExpanded {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isSetupCardExpanded = false
+                }
+            }
+        }
         .onDisappear {
             pulseCountdownTask?.cancel()
             pulseCountdownTask = nil
         }
     }
 
-    // MARK: - Card 1: File Drop & Cross-Device Clipboard
+    // MARK: - Card 1: Two-Column File Drop & Cross-Device Clipboard
 
     private var transferAndClipboardCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
             SectionHeaderView(
                 title: "传文件与剪贴板",
-                subtitle: "确保电脑与手机连接同一 Wi‑Fi（或手机个人热点）",
+                subtitle: "确保电脑与手机在同一 Wi‑Fi（或手机个人热点）",
                 icon: "paperplane.fill"
             ) {
                 StatusBadgePill(
@@ -147,9 +154,12 @@ public struct FileTransferView: View {
                 )
             }
 
-            fileDropZone
+            HStack(spacing: 10) {
+                fileDropZone
 
-            clipboardSyncActionTile
+                clipboardSyncActionTile
+                    .frame(width: 216)
+            }
         }
         .glassCard(
             highlighted: isDropTargeted || state.isBusy,
@@ -165,61 +175,61 @@ public struct FileTransferView: View {
             return BTScreenTheme.brandSapphire
         }()
 
-        return HStack(spacing: 16) {
+        return HStack(spacing: 12) {
             ZStack {
                 Circle()
                     .fill(accent.opacity(isDropTargeted ? 0.22 : 0.12))
-                    .frame(width: 50, height: 50)
+                    .frame(width: 42, height: 42)
 
                 Image(
                     systemName: isDropTargeted
                         ? "arrow.down.doc.fill"
                         : (state.isCompleted ? "checkmark.circle.fill" : "tray.and.arrow.up.fill")
                 )
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(accent)
                 .scaleEffect(isDropTargeted ? 1.08 : 1.0)
                 .animation(.easeOut(duration: 0.15), value: isDropTargeted)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text("发送到：\(state.targetDeviceName)")
-                        .font(.system(size: 13.5, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     if state.isBusy {
                         ProgressView()
                             .controlSize(.small)
-                            .scaleEffect(0.75)
+                            .scaleEffect(0.72)
                     }
                 }
 
                 Text(isDropTargeted ? "松开鼠标即可发送到手机" : state.statusDetail)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(isDropTargeted ? BTScreenTheme.captureEmerald : .secondary)
                     .lineLimit(2)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             Button {
                 onPickFiles()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                     Text("选择文件")
                 }
             }
-            .buttonStyle(TactilePillButtonStyle(variant: .primary))
+            .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
         }
-        .padding(.horizontal, 18)
-        .frame(height: 102)
+        .padding(.horizontal, 14)
+        .frame(height: 76)
         .frame(maxWidth: .infinity)
         .background {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 2, style: .continuous)
+            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 1, style: .continuous)
                 .fill(
                     isDropTargeted
                         ? BTScreenTheme.captureEmerald.opacity(0.10)
@@ -227,11 +237,11 @@ public struct FileTransferView: View {
                 )
         }
         .overlay {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 2, style: .continuous)
+            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 1, style: .continuous)
                 .strokeBorder(
                     accent.opacity(isDropTargeted ? 0.85 : 0.40),
                     style: StrokeStyle(
-                        lineWidth: isDropTargeted ? 1.8 : 1.2,
+                        lineWidth: isDropTargeted ? 1.7 : 1.15,
                         dash: [6, 4]
                     )
                 )
@@ -246,41 +256,49 @@ public struct FileTransferView: View {
         Button {
             onTriggerCrossDevicePaste()
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.on.clipboard.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(BTScreenTheme.captureEmerald)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(BTScreenTheme.captureEmerald)
 
-                Text("将电脑剪贴板内容粘贴到手机（控制手机时可直接按 ⌘⇧V）")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    Text("剪贴板同步粘贴")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .bold))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(BTScreenTheme.captureEmerald)
+                }
+
+                Text("把电脑复制内容发到手机并粘贴（控制时按 ⌘⇧V）")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
             .padding(.horizontal, 12)
-            .frame(height: BTScreenTheme.rowHeight)
-            .frame(maxWidth: .infinity)
+            .frame(height: 76)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 1, style: .continuous)
                     .fill(BTScreenTheme.captureEmerald.opacity(0.09))
             }
             .overlay {
-                RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 1, style: .continuous)
                     .strokeBorder(BTScreenTheme.captureEmerald.opacity(0.32), lineWidth: 0.85)
             }
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Card 2: Simplified 2-Step First-Time Setup (QR Code + Side-Button Pairing)
+    // MARK: - Card 2: Side-by-Side 2-Step First-Time Setup
 
     private var shortcutSetupAndPairingCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     isSetupCardExpanded.toggle()
@@ -288,85 +306,90 @@ public struct FileTransferView: View {
             } label: {
                 SectionHeaderView(
                     title: "首次配对设置（只需一次）",
-                    subtitle: "扫码添加快捷指令并绑定侧键，后续自动无感触发",
+                    subtitle: "左栏添加快捷指令，右栏绑定鼠标侧键，完成后自动无感触发",
                     icon: "qrcode.viewfinder"
                 ) {
                     Image(systemName: isSetupCardExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                 }
             }
             .buttonStyle(.plain)
 
             if isSetupCardExpanded {
-                stepOneQRAndAirDropSection
-                stepTwoSideButtonPairingSection
+                HStack(alignment: .top, spacing: 10) {
+                    stepOneQRAndAirDropColumn
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                    stepTwoSideButtonPairingColumn
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .glassCard()
     }
 
-    private var stepOneQRAndAirDropSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var stepOneQRAndAirDropColumn: some View {
+        VStack(alignment: .leading, spacing: 8) {
             stepHeaderRow(
                 stepNumber: "第 1 步",
-                title: "在手机上添加两条快捷指令",
-                hint: "推荐直接用手机相机扫码，免手打地址"
+                title: "添加两条快捷指令",
+                hint: "扫码免输地址"
             )
 
-            HStack(spacing: 14) {
+            HStack(alignment: .center, spacing: 10) {
                 if let qrImage = Self.makeQRCodeImage(from: state.setupPageURL) {
                     Image(nsImage: qrImage)
                         .interpolation(.none)
                         .resizable()
-                        .frame(width: 84, height: 84)
-                        .padding(6)
+                        .frame(width: 72, height: 72)
+                        .padding(5)
                         .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(Color.white)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.75)
                         )
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("用手机「相机」扫码打开配置页，按页面按钮即可一键下载或复制地址（不会受输入法或搜索引擎干扰）。也可直接用 AirDrop 发送：")
-                        .font(.system(size: 11.5))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("手机相机扫码打开配置页一键添加，或通过 AirDrop 直接发送：")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    HStack(spacing: 8) {
-                        Button {
-                            onPushShortcutAirDrop(true)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "airplayaudio")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("AirDrop 发「收文件」")
-                            }
-                            .frame(maxWidth: .infinity)
+                    Button {
+                        onPushShortcutAirDrop(true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "airplayaudio")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("AirDrop 发「收文件」")
                         }
-                        .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
-
-                        Button {
-                            onPushShortcutAirDrop(false)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "airplayaudio")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("AirDrop 发「跨机粘贴」")
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
+                        .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
+
+                    Button {
+                        onPushShortcutAirDrop(false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "airplayaudio")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("AirDrop 发「跨机粘贴」")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
                 }
             }
         }
-        .padding(12)
+        .padding(10)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.028))
@@ -377,28 +400,28 @@ public struct FileTransferView: View {
         }
     }
 
-    private var stepTwoSideButtonPairingSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var stepTwoSideButtonPairingColumn: some View {
+        VStack(alignment: .leading, spacing: 7) {
             stepHeaderRow(
                 stepNumber: "第 2 步",
-                title: "绑定辅助触控鼠标按钮",
-                hint: "点下方按钮后，2 秒内自动向手机发送对码信号"
+                title: "绑定辅助触控按钮",
+                hint: "点后 2 秒发信号"
             )
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("• iOS 26 / 27：设置 › 无障碍 › 触控 › 辅助触控 › 设备 › 点本机名称（或「自定义更多按钮…」）")
-                    .font(.system(size: 11.5))
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text("• iOS 26/27：设置 › 无障碍 › 触控 › 辅助触控 › 设备")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("• iOS 15 – 18：设置 › 辅助功能 › 触控 › 辅助触控 › 设备 › 点本机名称（或「自定义更多按钮…」）")
-                    .font(.system(size: 11.5))
+                    .lineLimit(1)
+                Text("• iOS 15–18：设置 › 辅助功能 › 触控 › 辅助触控 › 设备")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .padding(.bottom, 2)
 
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-                spacing: 8
-            ) {
+            Spacer(minLength: 0)
+
+            VStack(spacing: 6) {
                 sideButtonPulseControl(
                     buttonNumber: 4,
                     title: "对码「按钮 4」→ 绑收文件"
@@ -410,7 +433,7 @@ public struct FileTransferView: View {
                 )
             }
         }
-        .padding(12)
+        .padding(10)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.028))
@@ -431,19 +454,19 @@ public struct FileTransferView: View {
             HStack(spacing: 5) {
                 if isCounting {
                     Text("\(countdownSecondsLeft) 秒…")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .frame(height: 18)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .frame(height: 17)
                         .background(Capsule().fill(Color.white.opacity(0.24)))
                 } else if justFired {
                     Text("已发送")
                         .font(.system(size: 10.5, weight: .bold))
-                        .padding(.horizontal, 6)
-                        .frame(height: 18)
+                        .padding(.horizontal, 5)
+                        .frame(height: 17)
                         .background(Capsule().fill(Color.white.opacity(0.24)))
                 } else {
                     Image(systemName: "computermouse.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                 }
 
                 Text(title)
@@ -464,7 +487,7 @@ public struct FileTransferView: View {
 
     private var advancedTransferCard: some View {
         DisclosureGroup(isExpanded: $isAdvancedExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 Divider()
                     .padding(.top, 4)
 
@@ -477,12 +500,9 @@ public struct FileTransferView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("蓝牙自动输入（使用前请先将手机切为英文输入法）")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
+                    Text("蓝牙自动输入（使用前请先将手机切为英文输入法）")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
 
                     HStack(spacing: 8) {
                         Button("在手机 Safari 打开配置页") {
@@ -502,7 +522,7 @@ public struct FileTransferView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text("连接地址与密钥")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -531,7 +551,7 @@ public struct FileTransferView: View {
                 icon: "gearshape.2"
             )
         }
-        .glassCard()
+        .glassCard(padding: 12)
     }
 
     private func endpointCopyRow(label: String, value: String, tag: String) -> some View {
@@ -572,7 +592,7 @@ public struct FileTransferView: View {
             .disabled(value.isEmpty)
         }
         .padding(.horizontal, 8)
-        .frame(height: 30)
+        .frame(height: 28)
         .background {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(Color.primary.opacity(0.03))
@@ -580,6 +600,8 @@ public struct FileTransferView: View {
     }
 
     // MARK: - Reusable Subviews & QR Generator
+
+    private static let qrCIContext = CIContext(options: [.useSoftwareRenderer: true])
 
     private static func makeQRCodeImage(from string: String) -> NSImage? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -590,24 +612,23 @@ public struct FileTransferView: View {
         guard let outputImage = filter.outputImage else { return nil }
 
         let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let nsImage = NSImage(size: rep.size)
-        nsImage.addRepresentation(rep)
-        return nsImage
+        guard let cgImage = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
     private func stepHeaderRow(stepNumber: String, title: String, hint: String) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             stepBadge(stepNumber)
 
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             Text(hint)
-                .font(.system(size: 11))
+                .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -615,10 +636,10 @@ public struct FileTransferView: View {
 
     private func stepBadge(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+            .font(.system(size: 10, weight: .bold, design: .rounded))
             .foregroundStyle(BTScreenTheme.brandSapphire)
-            .padding(.horizontal, 7)
-            .frame(height: 19)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
             .background(
                 Capsule(style: .continuous)
                     .fill(BTScreenTheme.brandSapphire.opacity(0.13))
@@ -638,7 +659,7 @@ public struct FileTransferView: View {
                 .controlSize(.small)
         }
         .padding(.horizontal, 12)
-        .frame(height: 36)
+        .frame(height: 34)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))

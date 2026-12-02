@@ -26,17 +26,20 @@ public struct CanvasDeviceItem: Identifiable, Equatable {
     }
 }
 
-// MARK: - Interactive Multi-Screen Arrangement Canvas
+// MARK: - Interactive Real-Scale Multi-Screen Arrangement Canvas
 
 public struct DisplayCanvasView: View {
-    public var macScreenAspect: CGFloat
+    public var macScreenSize: CGSize
+    public var macPhysicalSizeMM: CGSize
     public var devices: [CanvasDeviceItem]
     public var activeDeviceID: String?
     public var activeNormalizedCursor: CGPoint?
+    public var liveMacNormalizedCursor: CGPoint?
     @Binding public var enableEdgeTransition: Bool
     @Binding public var enableCmdTabDeviceApps: Bool
     public var onUpdatePlacement: (_ deviceID: String, _ newPlacement: DeviceScreenPlacement) -> Void
     public var onSelectPrimary: (_ deviceID: String) -> Void
+    public var onRefreshMacCursor: (() -> Void)?
 
     @State private var selectedInspectorID: String?
     @State private var dragSession: ActiveDragSession?
@@ -77,7 +80,7 @@ public struct DisplayCanvasView: View {
         }
 
         func toLogicalDelta(_ canvasTranslation: CGSize) -> CGSize {
-            let safeScale = max(scale, 0.25)
+            let safeScale = max(scale, 0.20)
             return CGSize(
                 width: canvasTranslation.width / safeScale,
                 height: canvasTranslation.height / safeScale
@@ -86,38 +89,59 @@ public struct DisplayCanvasView: View {
     }
 
     private static let canvasCoordinateSpace = "BTScreenDisplayBlueprintCanvas"
-    private static let canvasHeight: CGFloat = 210
+    private static let canvasHeight: CGFloat = 174
+    private static let macBaseHeight: CGFloat = 104
     private static let seamGap: CGFloat = 2.5
 
     public init(
-        macScreenAspect: CGFloat = 16.0 / 10.0,
+        macScreenSize: CGSize = CGSize(width: 1728, height: 1117),
+        macPhysicalSizeMM: CGSize = CGSize(width: 344.2, height: 222.5),
         devices: [CanvasDeviceItem],
         activeDeviceID: String? = nil,
         activeNormalizedCursor: CGPoint? = nil,
+        liveMacNormalizedCursor: CGPoint? = nil,
         enableEdgeTransition: Binding<Bool>,
         enableCmdTabDeviceApps: Binding<Bool>,
         onUpdatePlacement: @escaping (_ deviceID: String, _ newPlacement: DeviceScreenPlacement) -> Void,
-        onSelectPrimary: @escaping (_ deviceID: String) -> Void
+        onSelectPrimary: @escaping (_ deviceID: String) -> Void,
+        onRefreshMacCursor: (() -> Void)? = nil
     ) {
-        self.macScreenAspect = macScreenAspect
+        self.macScreenSize = macScreenSize
+        self.macPhysicalSizeMM = macPhysicalSizeMM
         self.devices = devices
         self.activeDeviceID = activeDeviceID
         self.activeNormalizedCursor = activeNormalizedCursor
+        self.liveMacNormalizedCursor = liveMacNormalizedCursor
         self._enableEdgeTransition = enableEdgeTransition
         self._enableCmdTabDeviceApps = enableCmdTabDeviceApps
         self.onUpdatePlacement = onUpdatePlacement
         self.onSelectPrimary = onSelectPrimary
+        self.onRefreshMacCursor = onRefreshMacCursor
     }
 
     private var isCapturingAnyDevice: Bool {
         activeDeviceID != nil
     }
 
+    private var safeMacLogicalSize: CGSize {
+        CGSize(
+            width: max(macScreenSize.width, 800),
+            height: max(macScreenSize.height, 600)
+        )
+    }
+
+    /// Uniform point-to-canvas scale factor shared by the Mac display and all docked phones/iPads.
+    private var logicalUnitScale: CGFloat {
+        Self.macBaseHeight / safeMacLogicalSize.height
+    }
+
     private var macBaseSize: CGSize {
-        let clampedAspect = min(max(macScreenAspect, 1.25), 2.15)
-        let height: CGFloat = 86
-        let width = (height * clampedAspect).rounded()
-        return CGSize(width: width, height: height)
+        let safe = safeMacLogicalSize
+        let rawAspect = min(max(safe.width / safe.height, 1.20), 2.40)
+        return CGSize(
+            width: (Self.macBaseHeight * rawAspect).rounded(),
+            height: Self.macBaseHeight
+        )
     }
 
     private var inspectedDevice: CanvasDeviceItem? {
@@ -136,27 +160,40 @@ public struct DisplayCanvasView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             SectionHeaderView(
                 title: "屏幕位置排列",
-                subtitle: "拖拽手机图标摆放在电脑屏幕四边，鼠标滑过该边缘即可进入手机",
+                subtitle: "按真实尺寸比例显示 · 拖动手机对齐边缘，滑过绿线即可进入",
                 icon: "display.2"
             ) {
-                if isCapturingAnyDevice {
-                    StatusBadgePill(
-                        text: "控制中",
-                        color: BTScreenTheme.captureEmerald,
-                        isPulsing: true
-                    )
+                HStack(spacing: 8) {
+                    if isCapturingAnyDevice {
+                        StatusBadgePill(
+                            text: "控制中",
+                            color: BTScreenTheme.captureEmerald,
+                            isPulsing: true
+                        )
+                    }
+
+                    HStack(spacing: 5) {
+                        Text("滑过边缘自动进入")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Toggle("", isOn: $enableEdgeTransition)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                    }
                 }
             }
 
             blueprintCanvas
                 .frame(height: Self.canvasHeight)
-
-            canvasToggleRow("鼠标滑到屏幕边缘自动切换手机", isOn: $enableEdgeTransition)
         }
-        .glassCard()
+        .glassCard(padding: BTScreenTheme.cardPadding)
+        .onAppear {
+            onRefreshMacCursor?()
+        }
     }
 
     // MARK: - Blueprint Canvas
@@ -171,29 +208,28 @@ public struct DisplayCanvasView: View {
             )
             // Anchor camera transform to settled placements so dragging never shifts the Mac under the cursor
             let transform = computeTransform(logicalRects: committedRects, canvasSize: canvasSize)
-            let macCanvasRect = transform.toCanvas(
-                liveRects[DeviceScreenPlacement.macAnchorID] ?? defaultMacLogicalRect
-            )
+            let macLogicalRect = liveRects[DeviceScreenPlacement.macAnchorID] ?? defaultMacLogicalRect
+            let macCanvasRect = transform.toCanvas(macLogicalRect)
             let activeSeams = computeActiveSeams(logicalRects: liveRects, transform: transform)
 
             ZStack(alignment: .topLeading) {
                 blueprintBackground
 
-                // Glowing emerald seams on active connected edges
+                // Glowing emerald entry gates on active connected edges
                 ForEach(activeSeams) { seam in
                     seamGlowView(seam)
                 }
 
-                // Central Mac screen
+                // Central Mac screen (with ruler ticks + live Mac cursor dot)
                 macDisplayTile(rect: macCanvasRect)
 
                 // Empty-state ghost hint on right edge when no devices are saved yet
                 if devices.isEmpty {
-                    ghostPhonePlaceholder(macRect: macCanvasRect)
+                    ghostPhonePlaceholder(macRect: macCanvasRect, scale: transform.scale)
                 }
 
-                // Docked iPhone / iPad tiles
-                ForEach(devices) { item in
+                // Docked iPhone / iPad tiles at true physical scale
+                ForEach(Array(devices.enumerated()), id: \.element.id) { index, item in
                     if let logicalRect = liveRects[item.id] {
                         let tileRect = transform.toCanvas(logicalRect)
                         let effectivePlacement = (dragSession?.deviceID == item.id)
@@ -202,6 +238,7 @@ public struct DisplayCanvasView: View {
 
                         deviceTile(
                             item: item,
+                            badgeIndex: devices.count > 1 ? (index + 1) : nil,
                             effectivePlacement: effectivePlacement,
                             rect: tileRect,
                             isDraggingThis: dragSession?.deviceID == item.id,
@@ -211,11 +248,29 @@ public struct DisplayCanvasView: View {
                     }
                 }
 
-                // Compact quick-control pill in bottom-right corner of blueprint
+                // Bottom-left real-scale entry zone indicator
+                if let target = inspectedDevice,
+                   let childLogical = liveRects[target.id] {
+                    let effectivePlacement = (dragSession?.deviceID == target.id)
+                        ? (dragSession?.previewPlacement ?? target.placement)
+                        : target.placement
+                    entryRangeBadge(
+                        placement: effectivePlacement,
+                        macLogicalRect: macLogicalRect,
+                        deviceLogicalRect: childLogical
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(.leading, 10)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                }
+
+                // Bottom-right quick-control pill
                 if let target = inspectedDevice {
                     inspectorQuickPill(for: target)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        .padding(8)
+                        .padding(.trailing, 8)
+                        .padding(.bottom, 7)
                 }
             }
             .coordinateSpace(name: Self.canvasCoordinateSpace)
@@ -248,8 +303,8 @@ public struct DisplayCanvasView: View {
 
             Canvas { context, size in
                 let spacing: CGFloat = 16
-                let dotRadius: CGFloat = 0.85
-                let dotColor = Color.white.opacity(0.085)
+                let dotRadius: CGFloat = 0.8
+                let dotColor = Color.white.opacity(0.08)
 
                 var y: CGFloat = 12
                 while y < size.height - 6 {
@@ -271,7 +326,7 @@ public struct DisplayCanvasView: View {
         }
     }
 
-    // MARK: - Central Mac Display Tile
+    // MARK: - Central Mac Display Tile (True Scale + Ruler Ticks + Live Cursor)
 
     private func macDisplayTile(rect: CGRect) -> some View {
         let isMacActive = !isCapturingAnyDevice
@@ -292,33 +347,93 @@ public struct DisplayCanvasView: View {
                     )
                 )
 
-            // Subtle macOS menu bar strip
+            // Subtle macOS Menu Bar + Dock orientation cues
             VStack(spacing: 0) {
                 Rectangle()
-                    .fill(Color.white.opacity(isMacActive ? 0.12 : 0.05))
-                    .frame(height: 6)
+                    .fill(Color.white.opacity(isMacActive ? 0.13 : 0.05))
+                    .frame(height: 5.5)
                 Spacer(minLength: 0)
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(isMacActive ? 0.14 : 0.06))
+                    .frame(width: min(rect.width * 0.26, 38), height: 3)
+                    .padding(.bottom, 3.5)
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            VStack(spacing: 4) {
+            // 25% / 50% / 75% edge ruler ticks for spatial position reference
+            Canvas { context, size in
+                let tickFractions: [CGFloat] = [0.25, 0.50, 0.75]
+                let tickColor = Color.white.opacity(isMacActive ? 0.22 : 0.10)
+                for frac in tickFractions {
+                    let len: CGFloat = (frac == 0.50) ? 4.5 : 3.0
+                    let y = size.height * frac
+                    let x = size.width * frac
+
+                    var leftTick = Path()
+                    leftTick.move(to: CGPoint(x: 1, y: y))
+                    leftTick.addLine(to: CGPoint(x: 1 + len, y: y))
+                    context.stroke(leftTick, with: .color(tickColor), lineWidth: 0.85)
+
+                    var rightTick = Path()
+                    rightTick.move(to: CGPoint(x: size.width - 1 - len, y: y))
+                    rightTick.addLine(to: CGPoint(x: size.width - 1, y: y))
+                    context.stroke(rightTick, with: .color(tickColor), lineWidth: 0.85)
+
+                    var topTick = Path()
+                    topTick.move(to: CGPoint(x: x, y: 1))
+                    topTick.addLine(to: CGPoint(x: x, y: 1 + len))
+                    context.stroke(topTick, with: .color(tickColor), lineWidth: 0.85)
+
+                    var bottomTick = Path()
+                    bottomTick.move(to: CGPoint(x: x, y: size.height - 1 - len))
+                    bottomTick.addLine(to: CGPoint(x: x, y: size.height - 1))
+                    context.stroke(bottomTick, with: .color(tickColor), lineWidth: 0.85)
+                }
+            }
+
+            VStack(spacing: 3) {
                 Image(systemName: "desktopcomputer")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isMacActive ? BTScreenTheme.brandCyan : Color.white.opacity(0.65))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isMacActive ? BTScreenTheme.brandCyan : Color.white.opacity(0.60))
 
                 Text("Mac")
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(isMacActive ? .white : Color.white.opacity(0.70))
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(isMacActive ? .white : Color.white.opacity(0.68))
+            }
+
+            // Live Mac cursor dot so user can align mouse directly with the green phone seam
+            if isMacActive, let macCursor = liveMacNormalizedCursor {
+                let u = min(max(macCursor.x, 0.0), 1.0)
+                let v = min(max(macCursor.y, 0.0), 1.0)
+                let inset: CGFloat = 4
+                let innerW = max(rect.width - inset * 2, 2)
+                let innerH = max(rect.height - inset * 2, 2)
+                let dotX = -rect.width / 2 + inset + u * innerW
+                let dotY = -rect.height / 2 + inset + v * innerH
+
+                ZStack {
+                    Circle()
+                        .fill(BTScreenTheme.brandCyan.opacity(0.38))
+                        .frame(width: 11, height: 11)
+                    Circle()
+                        .fill(BTScreenTheme.brandCyan)
+                        .frame(width: 5.5, height: 5.5)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 2.2, height: 2.2)
+                }
+                .shadow(color: BTScreenTheme.brandCyan.opacity(0.8), radius: 3)
+                .offset(x: dotX, y: dotY)
             }
         }
         .frame(width: rect.width, height: rect.height)
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: isMacActive ? 1.5 : 0.9)
+                .strokeBorder(borderColor, lineWidth: isMacActive ? 1.45 : 0.9)
         }
         .shadow(
-            color: isMacActive ? BTScreenTheme.brandSapphire.opacity(0.32) : Color.black.opacity(0.25),
-            radius: isMacActive ? 9 : 4,
+            color: isMacActive ? BTScreenTheme.brandSapphire.opacity(0.30) : Color.black.opacity(0.25),
+            radius: isMacActive ? 8 : 4,
             x: 0,
             y: 2
         )
@@ -326,43 +441,43 @@ public struct DisplayCanvasView: View {
         .allowsHitTesting(false)
     }
 
-    private func ghostPhonePlaceholder(macRect: CGRect) -> some View {
-        let ghostSize = baseLogicalSize(for: .iphone)
+    private func ghostPhonePlaceholder(macRect: CGRect, scale: CGFloat) -> some View {
+        let rawSize = deviceLogicalSize(for: DeviceScreenPlacement(preset: .iphone))
+        let ghostSize = CGSize(width: rawSize.width * scale, height: rawSize.height * scale)
         let ghostCenter = CGPoint(
-            x: macRect.maxX + Self.seamGap + ghostSize.width / 2,
+            x: macRect.maxX + Self.seamGap * scale + ghostSize.width / 2,
             y: macRect.midY
         )
 
         return ZStack {
-            VStack(spacing: 4) {
-                Image(systemName: "iphone")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.35))
-            }
-            .frame(width: ghostSize.width, height: ghostSize.height)
-            .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        Color.white.opacity(0.20),
-                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                    )
-            }
-            .position(ghostCenter)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    Color.white.opacity(0.20),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                )
+                .frame(width: ghostSize.width, height: ghostSize.height)
+                .overlay {
+                    Image(systemName: "iphone")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.35))
+                }
+                .position(ghostCenter)
 
-            Text("配对后拖拽手机磁吸四边")
-                .font(.system(size: 11, weight: .medium))
+            Text("连接手机后，可沿屏幕四边自由拖动对齐真实摆放位置")
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.45))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .padding(.bottom, 8)
         }
         .allowsHitTesting(false)
     }
 
-    // MARK: - Docked Mobile Device Tile
+    // MARK: - Docked Mobile Device Tile (Clean Proportional Hardware Silhouette)
 
     private func deviceTile(
         item: CanvasDeviceItem,
+        badgeIndex: Int?,
         effectivePlacement: DeviceScreenPlacement,
         rect: CGRect,
         isDraggingThis: Bool,
@@ -371,24 +486,33 @@ public struct DisplayCanvasView: View {
     ) -> some View {
         let isCapturingThis = (activeDeviceID == item.id)
         let isSelected = (inspectedDevice?.id == item.id)
+        let cornerRadius: CGFloat = min(6.5, min(rect.width, rect.height) * 0.24)
 
         let strokeColor: Color = {
             if isCapturingThis { return BTScreenTheme.captureEmerald }
             if isDraggingThis { return BTScreenTheme.brandCyan }
-            if item.isConnected && item.isPrimary { return BTScreenTheme.captureEmerald.opacity(0.82) }
-            if item.isConnected { return BTScreenTheme.brandSapphire.opacity(0.85) }
+            if item.isConnected && item.isPrimary { return BTScreenTheme.captureEmerald.opacity(0.88) }
+            if item.isConnected { return BTScreenTheme.brandSapphire.opacity(0.88) }
             return Color.white.opacity(0.28)
         }()
 
+        let statusDotColor: Color = {
+            if isCapturingThis { return BTScreenTheme.captureEmerald }
+            if item.isConnected {
+                return item.isPrimary ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan
+            }
+            return BTScreenTheme.neutralSlate
+        }()
+
         return ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
                     LinearGradient(
                         colors: [
                             isCapturingThis
-                                ? BTScreenTheme.captureEmerald.opacity(0.30)
+                                ? BTScreenTheme.captureEmerald.opacity(0.32)
                                 : (item.isConnected
-                                    ? BTScreenTheme.brandSapphire.opacity(item.isPrimary ? 0.25 : 0.16)
+                                    ? BTScreenTheme.brandSapphire.opacity(item.isPrimary ? 0.26 : 0.16)
                                     : Color.white.opacity(0.05)),
                             Color(red: 0.09, green: 0.12, blue: 0.18)
                         ],
@@ -397,41 +521,48 @@ public struct DisplayCanvasView: View {
                     )
                 )
 
-            // Dynamic Island / camera notch + label
-            VStack(spacing: 3) {
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.25))
-                    .frame(width: min(rect.width * 0.36, 14), height: 2.5)
-                    .padding(.top, 4)
+            // Dynamic Island orientation cue (top in portrait, left in landscape)
+            if effectivePlacement.isLandscape {
+                HStack(spacing: 0) {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.26))
+                        .frame(width: 2.2, height: min(rect.height * 0.34, 11))
+                        .padding(.leading, 3.5)
+                    Spacer(minLength: 0)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.26))
+                        .frame(width: min(rect.width * 0.36, 11), height: 2.2)
+                        .padding(.top, 3.5)
+                    Spacer(minLength: 0)
+                }
+            }
 
-                Spacer(minLength: 0)
-
-                Circle()
-                    .fill(
-                        isCapturingThis
-                            ? BTScreenTheme.captureEmerald
-                            : (item.isConnected
-                                ? (item.isPrimary ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan)
-                                : BTScreenTheme.neutralSlate)
-                    )
-                    .frame(width: 5, height: 5)
-
-                Text(shortTileLabel(item.alias))
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(item.isConnected ? .white : Color.white.opacity(0.55))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 2)
-
-                Spacer(minLength: 2)
+            // Center indicator: multi-device number badge or clean status dot (no truncated text!)
+            if !isCapturingThis {
+                if let badgeIndex {
+                    Text("\(badgeIndex)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(item.isConnected ? .white : Color.white.opacity(0.55))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Circle().fill(statusDotColor.opacity(0.35)))
+                } else {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 5.5, height: 5.5)
+                        .shadow(color: statusDotColor.opacity(0.6), radius: 2.5)
+                }
             }
 
             // Live shadow cursor dot inside active phone when capturing
             if isCapturingThis, let normCursor = activeNormalizedCursor {
                 let clampedX = min(max(normCursor.x, 0.0), 1.0)
                 let clampedY = min(max(normCursor.y, 0.0), 1.0)
-                let insetX: CGFloat = 5
-                let insetY: CGFloat = 6
+                let insetX: CGFloat = min(4.5, rect.width * 0.18)
+                let insetY: CGFloat = min(5.0, rect.height * 0.14)
                 let innerW = max(rect.width - insetX * 2, 2)
                 let innerH = max(rect.height - insetY * 2, 2)
                 let dotX = -rect.width / 2 + insetX + clampedX * innerW
@@ -440,13 +571,13 @@ public struct DisplayCanvasView: View {
                 ZStack {
                     Circle()
                         .fill(BTScreenTheme.captureEmerald.opacity(0.45))
-                        .frame(width: 12, height: 12)
+                        .frame(width: 11, height: 11)
                     Circle()
                         .fill(BTScreenTheme.captureEmerald)
-                        .frame(width: 6.5, height: 6.5)
+                        .frame(width: 6, height: 6)
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 2.5, height: 2.5)
+                        .frame(width: 2.2, height: 2.2)
                 }
                 .shadow(color: BTScreenTheme.captureEmerald, radius: 4)
                 .offset(x: dotX, y: dotY)
@@ -456,13 +587,13 @@ public struct DisplayCanvasView: View {
         .frame(width: rect.width, height: rect.height)
         .overlay {
             if item.isConnected || isDraggingThis {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         strokeColor,
                         lineWidth: (isCapturingThis || isDraggingThis || isSelected) ? 1.5 : 1.0
                     )
             } else {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         strokeColor,
                         style: StrokeStyle(lineWidth: 1.0, dash: [4, 2.5])
@@ -477,22 +608,25 @@ public struct DisplayCanvasView: View {
             x: 0,
             y: isDraggingThis ? 3 : 1
         )
-        .scaleEffect(isDraggingThis ? 1.05 : 1.0)
+        .scaleEffect(isDraggingThis ? 1.06 : 1.0)
+        .contentShape(Rectangle().inset(by: -4))
         .position(x: rect.midX, y: rect.midY)
-        .help("\(item.alias) · \(effectivePlacement.preset.displayName) · \(effectivePlacement.edge.displayName)")
+        .help("\(item.alias) · \(effectivePlacement.preset.displayName)\(effectivePlacement.isLandscape ? " 横屏" : " 竖屏") · Mac \(effectivePlacement.edge.displayName)")
         .onTapGesture {
             selectedInspectorID = item.id
             onSelectPrimary(item.id)
         }
         .gesture(
-            DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.canvasCoordinateSpace))
+            DragGesture(minimumDistance: 3, coordinateSpace: .named(Self.canvasCoordinateSpace))
                 .onChanged { value in
                     selectedInspectorID = item.id
                     let startCenter: CGPoint
                     if let session = dragSession, session.deviceID == item.id {
                         startCenter = session.startLogicalCenter
                     } else {
-                        let baseRect = committedLogicalRects[item.id] ?? CGRect(x: 80, y: -35, width: 34, height: 70)
+                        let fallbackSize = deviceLogicalSize(for: item.placement)
+                        let baseRect = committedLogicalRects[item.id]
+                            ?? CGRect(x: 80, y: -fallbackSize.height / 2, width: fallbackSize.width, height: fallbackSize.height)
                         startCenter = CGPoint(x: baseRect.midX, y: baseRect.midY)
                     }
 
@@ -517,7 +651,7 @@ public struct DisplayCanvasView: View {
                 .onEnded { _ in
                     if let session = dragSession, session.deviceID == item.id {
                         let committed = session.previewPlacement
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
                             dragSession = nil
                             onUpdatePlacement(item.id, committed)
                         }
@@ -541,7 +675,7 @@ public struct DisplayCanvasView: View {
                     onUpdatePlacement(item.id, updated)
                 } label: {
                     HStack {
-                        Text("尺寸比例：\(preset.displayName)")
+                        Text("设备尺寸：\(preset.displayName)")
                         if item.placement.preset == preset {
                             Image(systemName: "checkmark")
                         }
@@ -549,10 +683,18 @@ public struct DisplayCanvasView: View {
                 }
             }
 
+            Button {
+                var updated = item.placement
+                updated.isLandscape.toggle()
+                onUpdatePlacement(item.id, updated)
+            } label: {
+                Text(item.placement.isLandscape ? "切换为竖屏摆放" : "切换为横屏摆放")
+            }
+
             Divider()
 
             ForEach(ScreenEdge.allCases, id: \.rawValue) { edge in
-                Button("快速吸附至 Mac \(edge.displayName)") {
+                Button("吸附至 Mac \(edge.displayName)居中") {
                     var updated = item.placement
                     updated.anchorID = DeviceScreenPlacement.macAnchorID
                     updated.edge = edge
@@ -585,8 +727,8 @@ public struct DisplayCanvasView: View {
 
     private func seamGlowView(_ seam: SeamSegment) -> some View {
         let length = seam.isHorizontal
-            ? max(abs(seam.end.x - seam.start.x), 8)
-            : max(abs(seam.end.y - seam.start.y), 8)
+            ? max(abs(seam.end.x - seam.start.x), 6)
+            : max(abs(seam.end.y - seam.start.y), 6)
         let midPoint = CGPoint(
             x: (seam.start.x + seam.end.x) / 2,
             y: (seam.start.y + seam.end.y) / 2
@@ -594,10 +736,10 @@ public struct DisplayCanvasView: View {
         let isHighlighted = seam.isCapturingThis || (enableEdgeTransition && seam.isPrimary)
 
         return Capsule(style: .continuous)
-            .fill(BTScreenTheme.captureEmerald.opacity(isHighlighted ? 0.95 : 0.65))
+            .fill(BTScreenTheme.captureEmerald.opacity(isHighlighted ? 0.96 : 0.65))
             .frame(
-                width: seam.isHorizontal ? length : 3.0,
-                height: seam.isHorizontal ? 3.0 : length
+                width: seam.isHorizontal ? length : 3.2,
+                height: seam.isHorizontal ? 3.2 : length
             )
             .shadow(
                 color: BTScreenTheme.captureEmerald.opacity(isHighlighted ? 0.85 : 0.45),
@@ -607,7 +749,42 @@ public struct DisplayCanvasView: View {
             .allowsHitTesting(false)
     }
 
-    // MARK: - Selected Phone Compact Pill
+    // MARK: - Real-Scale Entry Range Readout & Quick Control Pill
+
+    private func entryRangeBadge(
+        placement: DeviceScreenPlacement,
+        macLogicalRect: CGRect,
+        deviceLogicalRect: CGRect
+    ) -> some View {
+        let rangeDescription: String = {
+            guard placement.anchorID == DeviceScreenPlacement.macAnchorID else {
+                return "真实比例 · 串联停靠(\(placement.edge.displayName))"
+            }
+            switch placement.edge {
+            case .left, .right:
+                let startPct = Int((max(0, (deviceLogicalRect.minY - macLogicalRect.minY) / max(macLogicalRect.height, 1)) * 100).rounded())
+                let endPct = Int((min(1, (deviceLogicalRect.maxY - macLogicalRect.minY) / max(macLogicalRect.height, 1)) * 100).rounded())
+                return "真实比例 · \(placement.edge.displayName) \(startPct)%–\(endPct)% 区域滑入"
+            case .top, .bottom:
+                let startPct = Int((max(0, (deviceLogicalRect.minX - macLogicalRect.minX) / max(macLogicalRect.width, 1)) * 100).rounded())
+                let endPct = Int((min(1, (deviceLogicalRect.maxX - macLogicalRect.minX) / max(macLogicalRect.width, 1)) * 100).rounded())
+                return "真实比例 · \(placement.edge.displayName) \(startPct)%–\(endPct)% 区域滑入"
+            }
+        }()
+
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(BTScreenTheme.captureEmerald)
+                .frame(width: 5, height: 5)
+            Text(rangeDescription)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .foregroundStyle(Color.white.opacity(0.72))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.38)))
+    }
 
     private func inspectorQuickPill(for item: CanvasDeviceItem) -> some View {
         let activePlacement = (dragSession?.deviceID == item.id)
@@ -617,9 +794,9 @@ public struct DisplayCanvasView: View {
         return HStack(spacing: 5) {
             Text(item.alias)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.88))
+                .foregroundStyle(Color.white.opacity(0.92))
                 .lineLimit(1)
-                .frame(maxWidth: 82)
+                .frame(maxWidth: 128)
 
             Rectangle()
                 .fill(Color.white.opacity(0.16))
@@ -645,7 +822,32 @@ public struct DisplayCanvasView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("切换 iPhone / iPad 屏幕比例")
+            .help("切换 iPhone / iPad 真实物理尺寸")
+
+            // Toggle Portrait / Landscape
+            Button {
+                var updated = item.placement
+                updated.isLandscape.toggle()
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                    onUpdatePlacement(item.id, updated)
+                }
+            } label: {
+                HStack(spacing: 2.5) {
+                    Image(systemName: activePlacement.isLandscape ? "iphone.landscape" : "iphone")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(activePlacement.isLandscape ? "横屏" : "竖屏")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.82))
+                .padding(.horizontal, 5.5)
+                .frame(height: 18)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.10))
+                )
+            }
+            .buttonStyle(.plain)
+            .help("切换手机竖屏 / 横屏摆放方向")
 
             // Quick-snap 左 / 右 / 上 / 下
             HStack(spacing: 2) {
@@ -656,10 +858,10 @@ public struct DisplayCanvasView: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: 25)
+        .frame(height: 24)
         .background {
             Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.48))
+                .fill(Color.black.opacity(0.50))
         }
         .overlay {
             Capsule(style: .continuous)
@@ -698,52 +900,36 @@ public struct DisplayCanvasView: View {
         .help("吸附至 Mac \(edge.displayName)")
     }
 
-    // MARK: - Bottom Toggle Tile
-
-    private func canvasToggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            Spacer(minLength: 6)
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: BTScreenTheme.rowHeight)
-        .background {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .fill(Color.primary.opacity(0.035))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
-        }
-    }
-
-    // MARK: - Spatial Layout & Edge-Snap Math
+    // MARK: - True-Scale Spatial Layout & Edge-Snap Math
 
     private var defaultMacLogicalRect: CGRect {
         let size = macBaseSize
         return CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height)
     }
 
-    private func baseLogicalSize(for preset: DeviceFormFactorPreset) -> CGSize {
-        switch preset {
-        case .iphone:
-            return CGSize(width: 34, height: 70)
-        case .ipad:
-            return CGSize(width: 54, height: 74)
-        }
-    }
-
-    private func shortTileLabel(_ alias: String) -> String {
-        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > 8 else { return trimmed }
-        return String(trimmed.prefix(7)) + "…"
+    /// Exact 1:1 physical-scale device size matching `VirtualDisplayRouter.resolveDockedDeviceSizeInMacPoints`.
+    private func deviceLogicalSize(for placement: DeviceScreenPlacement) -> CGSize {
+        let safeMac = safeMacLogicalSize
+        let macRect = DisplayRect(
+            x: 0,
+            y: 0,
+            width: Double(safeMac.width),
+            height: Double(safeMac.height)
+        )
+        let physMM = (
+            width: Double(macPhysicalSizeMM.width),
+            height: Double(macPhysicalSizeMM.height)
+        )
+        let dockedInMacPts = VirtualDisplayRouter.resolveDockedDeviceSizeInMacPoints(
+            macScreen: macRect,
+            macPhysicalSizeMM: physMM,
+            placement: placement
+        )
+        let scale = logicalUnitScale
+        return CGSize(
+            width: max(CGFloat(dockedInMacPts.width) * scale, 14),
+            height: max(CGFloat(dockedInMacPts.height) * scale, 14)
+        )
     }
 
     private func dependsOn(candidateID: String, targetID: String) -> Bool {
@@ -780,7 +966,7 @@ public struct DisplayCanvasView: View {
                 if let anchorRect = resolved[p.anchorID] {
                     resolved[item.id] = dockedLogicalRect(
                         anchorRect: anchorRect,
-                        deviceSize: baseLogicalSize(for: p.preset),
+                        deviceSize: deviceLogicalSize(for: p),
                         edge: p.edge,
                         offsetRatio: p.offsetRatio
                     )
@@ -798,7 +984,7 @@ public struct DisplayCanvasView: View {
             let p = (item.id == overrideID ? overridePlacement : nil) ?? item.placement
             resolved[item.id] = dockedLogicalRect(
                 anchorRect: macRect,
-                deviceSize: baseLogicalSize(for: p.preset),
+                deviceSize: deviceLogicalSize(for: p),
                 edge: p.edge,
                 offsetRatio: p.offsetRatio
             )
@@ -865,11 +1051,10 @@ public struct DisplayCanvasView: View {
         ratio: CGFloat
     ) -> CGFloat {
         let span = anchorLength - childLength
-        if abs(span) >= 6 {
+        if abs(span) >= 2 {
+            // Exact match with VirtualDisplayRouter.computeDockedFrame: anchorMin + (anchorLength - childLength) * ratio
             return anchorMin + span * ratio
         }
-        // When anchor and child have nearly identical edge length (e.g. phone chained to phone),
-        // allow subtle +/-25% sliding while keeping 0.5 centered
         let slideAllowance = childLength * 0.5
         return (anchorMin + (anchorLength - childLength) / 2) + (ratio - 0.5) * slideAllowance
     }
@@ -882,7 +1067,7 @@ public struct DisplayCanvasView: View {
     ) -> Double {
         let span = anchorLength - childLength
         let rawRatio: CGFloat
-        if abs(span) >= 6 {
+        if abs(span) >= 2 {
             let desiredOrigin = desiredChildCenter - childLength / 2
             rawRatio = (desiredOrigin - anchorMin) / span
         } else {
@@ -893,8 +1078,7 @@ public struct DisplayCanvasView: View {
         }
 
         let clamped = min(max(Double(rawRatio), 0.0), 1.0)
-        // Subtle center magnetic detent so 50% alignment feels effortless
-        if abs(clamped - 0.5) < 0.035 {
+        if abs(clamped - 0.5) < 0.03 {
             return 0.5
         }
         return (clamped * 1000).rounded() / 1000
@@ -906,9 +1090,9 @@ public struct DisplayCanvasView: View {
         committedRects: [String: CGRect]
     ) -> DeviceScreenPlacement {
         let preset = item.placement.preset
-        let devSize = baseLogicalSize(for: preset)
+        let isLandscape = item.placement.isLandscape
+        let devSize = deviceLogicalSize(for: item.placement)
 
-        // Candidate anchors: "mac" plus any non-dependent placed device
         var anchorIDs: [String] = [DeviceScreenPlacement.macAnchorID]
         for other in devices where other.id != item.id {
             if !dependsOn(candidateID: other.id, targetID: item.id),
@@ -921,7 +1105,8 @@ public struct DisplayCanvasView: View {
             anchorID: DeviceScreenPlacement.macAnchorID,
             edge: item.placement.edge,
             offsetRatio: item.placement.offsetRatio,
-            preset: preset
+            preset: preset,
+            isLandscape: isLandscape
         )
         var bestScore = CGFloat.greatestFiniteMagnitude
 
@@ -958,15 +1143,13 @@ public struct DisplayCanvasView: View {
                 let dy = desiredLogicalCenter.y - candidateRect.midY
                 var score = hypot(dx, dy)
 
-                // Penalize overlapping Mac or another stationary screen
                 for (otherID, otherRect) in committedRects where otherID != item.id {
-                    let shrunkCandidate = candidateRect.insetBy(dx: 2, dy: 2)
+                    let shrunkCandidate = candidateRect.insetBy(dx: 1.5, dy: 1.5)
                     if shrunkCandidate.intersects(otherRect) {
                         score += 140
                     }
                 }
 
-                // Prefer direct Mac docking unless chaining onto an outer device is distinctly closer
                 if anchorID != DeviceScreenPlacement.macAnchorID {
                     score += 6
                 }
@@ -977,7 +1160,8 @@ public struct DisplayCanvasView: View {
                         anchorID: anchorID,
                         edge: edge,
                         offsetRatio: ratio,
-                        preset: preset
+                        preset: preset,
+                        isLandscape: isLandscape
                     )
                 }
             }
@@ -1002,16 +1186,16 @@ public struct DisplayCanvasView: View {
             union = union.union(rect)
         }
 
-        let horizontalPadding: CGFloat = 28
-        let topPadding: CGFloat = 14
-        let bottomPadding: CGFloat = devices.isEmpty ? 14 : 34 // Keep room for bottom-right quick pill
+        let horizontalPadding: CGFloat = 24
+        let topPadding: CGFloat = 10
+        let bottomPadding: CGFloat = 34 // Leave clear room for bottom badges
 
         let availableWidth = max(canvasSize.width - horizontalPadding * 2, 80)
-        let availableHeight = max(canvasSize.height - topPadding - bottomPadding, 80)
+        let availableHeight = max(canvasSize.height - topPadding - bottomPadding, 72)
 
         let scaleX = availableWidth / max(union.width, 1)
         let scaleY = availableHeight / max(union.height, 1)
-        let scale = min(1.0, min(scaleX, scaleY))
+        let scale = min(1.08, min(scaleX, scaleY))
 
         let viewportCenter = CGPoint(
             x: canvasSize.width / 2,
@@ -1049,8 +1233,8 @@ public struct DisplayCanvasView: View {
 
             switch p.edge {
             case .left, .right:
-                let overlapMinY = max(anchorRect.minY, childRect.minY) + 3
-                let overlapMaxY = min(anchorRect.maxY, childRect.maxY) - 3
+                let overlapMinY = max(anchorRect.minY, childRect.minY) + 1.5
+                let overlapMaxY = min(anchorRect.maxY, childRect.maxY) - 1.5
                 guard overlapMaxY > overlapMinY else { continue }
                 let seamX = p.edge == .left
                     ? (anchorRect.minX + childRect.maxX) / 2
@@ -1067,8 +1251,8 @@ public struct DisplayCanvasView: View {
                 )
 
             case .top, .bottom:
-                let overlapMinX = max(anchorRect.minX, childRect.minX) + 3
-                let overlapMaxX = min(anchorRect.maxX, childRect.maxX) - 3
+                let overlapMinX = max(anchorRect.minX, childRect.minX) + 1.5
+                let overlapMaxX = min(anchorRect.maxX, childRect.maxX) - 1.5
                 guard overlapMaxX > overlapMinX else { continue }
                 let seamY = p.edge == .top
                     ? (anchorRect.minY + childRect.maxY) / 2

@@ -51,7 +51,7 @@ public struct MainDashboardView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 700, minHeight: 480)
+        .frame(minWidth: 840, minHeight: 560)
         .task {
             viewModel.bootstrap()
         }

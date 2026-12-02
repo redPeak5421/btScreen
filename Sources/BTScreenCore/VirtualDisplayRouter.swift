@@ -36,19 +36,26 @@ public struct VirtualDeviceDisplay: Equatable, Sendable, Identifiable {
     public let isConnected: Bool
     public let placement: DeviceScreenPlacement
     public let frame: DisplayRect
+    public let pointerWidth: Double
+    public let pointerHeight: Double
 
     public init(
         id: String,
         alias: String,
         isConnected: Bool,
         placement: DeviceScreenPlacement,
-        frame: DisplayRect
+        frame: DisplayRect,
+        pointerWidth: Double? = nil,
+        pointerHeight: Double? = nil
     ) {
         self.id = id
         self.alias = alias
         self.isConnected = isConnected
         self.placement = placement
         self.frame = frame
+        let defaultPtr = placement.logicalPointerSize
+        self.pointerWidth = pointerWidth ?? defaultPtr.width
+        self.pointerHeight = pointerHeight ?? defaultPtr.height
     }
 }
 
@@ -134,21 +141,46 @@ public final class VirtualDisplayRouter {
         guard let activeID = activeDeviceID,
               let cursor = shadowCursor,
               let display = deviceDisplays.first(where: { $0.id == activeID }),
-              display.frame.width > 0,
-              display.frame.height > 0 else {
+              display.pointerWidth > 0,
+              display.pointerHeight > 0 else {
             return nil
         }
-        let u = Self.clamp(cursor.x / display.frame.width, min: 0.0, max: 1.0)
-        let v = Self.clamp(cursor.y / display.frame.height, min: 0.0, max: 1.0)
+        let u = Self.clamp(cursor.x / display.pointerWidth, min: 0.0, max: 1.0)
+        let v = Self.clamp(cursor.y / display.pointerHeight, min: 0.0, max: 1.0)
         return (u: u, v: v)
     }
 
     // MARK: - Topology Configuration
 
+    /// Computes a mobile device's docked footprint `(width, height)` in Mac logical screen points.
+    /// When `macPhysicalSizeMM` is supplied (from `CGDisplayScreenSize`), the device rectangle is scaled
+    /// to exact real-world physical millimeter proportions relative to the Mac monitor!
+    public static func resolveDockedDeviceSizeInMacPoints(
+        macScreen: DisplayRect,
+        macPhysicalSizeMM: (width: Double, height: Double)?,
+        placement: DeviceScreenPlacement
+    ) -> (width: Double, height: Double) {
+        if let mm = macPhysicalSizeMM,
+           mm.width >= 80.0,
+           mm.height >= 60.0,
+           macScreen.width >= 200.0,
+           macScreen.height >= 200.0 {
+            let ptsPerMM = ((macScreen.width / mm.width) + (macScreen.height / mm.height)) * 0.5
+            let phys = placement.physicalSizeMM
+            let rawW = phys.width * ptsPerMM
+            let rawH = phys.height * ptsPerMM
+            let clampedW = clamp(rawW, min: 64.0, max: macScreen.width * 0.92)
+            let clampedH = clamp(rawH, min: 64.0, max: macScreen.height * 0.92)
+            return (width: clampedW, height: clampedH)
+        }
+        return placement.logicalPointerSize
+    }
+
     /// Resolves global `DisplayRect` frames for all configured devices docked to `"mac"` or chained to other devices.
     /// Cyclic or missing anchors safely fall back to `"mac"`.
     public func configure(
         macScreen: DisplayRect,
+        macPhysicalSizeMM: (width: Double, height: Double)? = nil,
         devices: [(id: String, alias: String, isConnected: Bool, placement: DeviceScreenPlacement)]
     ) {
         self.macScreenRect = macScreen
@@ -206,13 +238,25 @@ public final class VirtualDisplayRouter {
                 visiting.remove(id)
             }
 
-            let frame = Self.computeDockedFrame(anchor: anchorRect, placement: effectivePlacement)
+            let dockedSize = Self.resolveDockedDeviceSizeInMacPoints(
+                macScreen: macScreen,
+                macPhysicalSizeMM: macPhysicalSizeMM,
+                placement: effectivePlacement
+            )
+            let frame = Self.computeDockedFrame(
+                anchor: anchorRect,
+                placement: effectivePlacement,
+                dockedSize: dockedSize
+            )
+            let ptrSize = effectivePlacement.logicalPointerSize
             let display = VirtualDeviceDisplay(
                 id: entry.id,
                 alias: entry.alias,
                 isConnected: entry.isConnected,
                 placement: effectivePlacement,
-                frame: frame
+                frame: frame,
+                pointerWidth: ptrSize.width,
+                pointerHeight: ptrSize.height
             )
             resolvedByID[id] = display
             return display
@@ -231,13 +275,13 @@ public final class VirtualDisplayRouter {
             if let updatedActive = ordered.first(where: { $0.id == currentActiveID && $0.isConnected }) {
                 if let cursor = shadowCursor {
                     shadowCursor = (
-                        x: Self.clamp(cursor.x, min: 0.0, max: updatedActive.frame.width),
-                        y: Self.clamp(cursor.y, min: 0.0, max: updatedActive.frame.height)
+                        x: Self.clamp(cursor.x, min: 0.0, max: updatedActive.pointerWidth),
+                        y: Self.clamp(cursor.y, min: 0.0, max: updatedActive.pointerHeight)
                     )
                 } else {
                     shadowCursor = (
-                        x: updatedActive.frame.width * 0.5,
-                        y: updatedActive.frame.height * 0.5
+                        x: updatedActive.pointerWidth * 0.5,
+                        y: updatedActive.pointerHeight * 0.5
                     )
                 }
             } else {
@@ -250,7 +294,7 @@ public final class VirtualDisplayRouter {
     public func enterDeviceExplicitly(deviceID: String) {
         activeDeviceID = deviceID
         if let display = deviceDisplays.first(where: { $0.id == deviceID }) {
-            shadowCursor = (x: display.frame.width * 0.5, y: display.frame.height * 0.5)
+            shadowCursor = (x: display.pointerWidth * 0.5, y: display.pointerHeight * 0.5)
         } else {
             shadowCursor = (
                 x: DeviceFormFactorPreset.iphone.logicalWidth * 0.5,
@@ -329,8 +373,8 @@ public final class VirtualDisplayRouter {
         let spanLength = max(hit.spanEnd - hit.spanStart, 1.0)
         let ratio = Self.clamp((coordAlongEdge - hit.spanStart) / spanLength, min: 0.0, max: 1.0)
 
-        let devW = hit.display.frame.width
-        let devH = hit.display.frame.height
+        let devW = hit.display.pointerWidth
+        let devH = hit.display.pointerHeight
         let entryInsetX = min(Self.deviceEntryInset, devW * 0.5)
         let entryInsetY = min(Self.deviceEntryInset, devH * 0.5)
 
@@ -482,8 +526,8 @@ public final class VirtualDisplayRouter {
             return .none
         }
 
-        let width = activeDisplay.frame.width
-        let height = activeDisplay.frame.height
+        let width = activeDisplay.pointerWidth
+        let height = activeDisplay.pointerHeight
         let current = shadowCursor ?? (x: width * 0.5, y: height * 0.5)
 
         let rawX = current.x + dx
@@ -589,27 +633,36 @@ public final class VirtualDisplayRouter {
             return .returnToMac(macX: returnX, macY: returnY)
 
         case .device(let targetDisplay):
-            let globalX = activeDisplay.frame.minX + clampedX
-            let globalY = activeDisplay.frame.minY + clampedY
-            let targetW = targetDisplay.frame.width
-            let targetH = targetDisplay.frame.height
+            let fracX = width > 0 ? Self.clamp(clampedX / width, min: 0.0, max: 1.0) : 0.5
+            let fracY = height > 0 ? Self.clamp(clampedY / height, min: 0.0, max: 1.0) : 0.5
+            let globalX = activeDisplay.frame.minX + fracX * activeDisplay.frame.width
+            let globalY = activeDisplay.frame.minY + fracY * activeDisplay.frame.height
+            let targetW = targetDisplay.pointerWidth
+            let targetH = targetDisplay.pointerHeight
             let entryInsetX = min(Self.deviceEntryInset, targetW * 0.5)
             let entryInsetY = min(Self.deviceEntryInset, targetH * 0.5)
+
+            let targetFracX = targetDisplay.frame.width > 0
+                ? Self.clamp((globalX - targetDisplay.frame.minX) / targetDisplay.frame.width, min: 0.0, max: 1.0)
+                : 0.5
+            let targetFracY = targetDisplay.frame.height > 0
+                ? Self.clamp((globalY - targetDisplay.frame.minY) / targetDisplay.frame.height, min: 0.0, max: 1.0)
+                : 0.5
 
             let nextVirtX: Double
             let nextVirtY: Double
             switch exitEdge {
             case .right:
                 nextVirtX = entryInsetX
-                nextVirtY = Self.clamp(globalY - targetDisplay.frame.minY, min: 0.0, max: targetH)
+                nextVirtY = targetFracY * targetH
             case .left:
                 nextVirtX = max(0.0, targetW - entryInsetX)
-                nextVirtY = Self.clamp(globalY - targetDisplay.frame.minY, min: 0.0, max: targetH)
+                nextVirtY = targetFracY * targetH
             case .bottom:
-                nextVirtX = Self.clamp(globalX - targetDisplay.frame.minX, min: 0.0, max: targetW)
+                nextVirtX = targetFracX * targetW
                 nextVirtY = entryInsetY
             case .top:
-                nextVirtX = Self.clamp(globalX - targetDisplay.frame.minX, min: 0.0, max: targetW)
+                nextVirtX = targetFracX * targetW
                 nextVirtY = max(0.0, targetH - entryInsetY)
             }
 
@@ -769,8 +822,10 @@ public final class VirtualDisplayRouter {
             }
         }
 
-        let globalX = activeDisplay.frame.minX + localX
-        let globalY = activeDisplay.frame.minY + localY
+        let fracX = activeDisplay.pointerWidth > 0 ? Self.clamp(localX / activeDisplay.pointerWidth, min: 0.0, max: 1.0) : 0.5
+        let fracY = activeDisplay.pointerHeight > 0 ? Self.clamp(localY / activeDisplay.pointerHeight, min: 0.0, max: 1.0) : 0.5
+        let globalX = activeDisplay.frame.minX + fracX * activeDisplay.frame.width
+        let globalY = activeDisplay.frame.minY + fracY * activeDisplay.frame.height
         let globalAlongEdge = (edge == .left || edge == .right) ? globalY : globalX
 
         // 2. Check connected VirtualDeviceDisplay neighbors sharing this edge at the overlapping span.
@@ -802,10 +857,11 @@ public final class VirtualDisplayRouter {
 
     private static func computeDockedFrame(
         anchor: DisplayRect,
-        placement: DeviceScreenPlacement
+        placement: DeviceScreenPlacement,
+        dockedSize: (width: Double, height: Double)
     ) -> DisplayRect {
-        let width = placement.preset.logicalWidth
-        let height = placement.preset.logicalHeight
+        let width = dockedSize.width
+        let height = dockedSize.height
         let ratio = clamp(placement.offsetRatio, min: 0.0, max: 1.0)
 
         switch placement.edge {

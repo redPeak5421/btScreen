@@ -47,7 +47,7 @@ public struct IOSGuideView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        AdaptivePageContainer {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
                 PageHeaderView(title: "手机设置指南") {
                     HStack(spacing: 8) {
@@ -57,8 +57,7 @@ public struct IOSGuideView: View {
                     }
                 }
 
-                pairingCard
-                virtualMouseCard
+                setupChecklistCard
                 shortcutsCard
             }
             .padding(BTScreenTheme.pagePadding)
@@ -80,7 +79,7 @@ public struct IOSGuideView: View {
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? .white : .secondary)
                         .padding(.horizontal, 10)
-                        .frame(height: 26)
+                        .frame(height: 24)
                         .background {
                             if isSelected {
                                 Capsule(style: .continuous)
@@ -91,96 +90,82 @@ public struct IOSGuideView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(3)
+        .padding(2.5)
         .background {
             Capsule(style: .continuous)
                 .fill(Color.primary.opacity(0.06))
         }
     }
 
-    // MARK: - 1. Bluetooth Connection
+    // MARK: - 1. Unified Pairing & Version-Accurate Accessibility Checklist
 
-    private var pairingCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeaderView(title: "1. 连接蓝牙", icon: "iphone.radiowaves.left.and.right")
-
-            settingPathRow(
-                label: "配对连接",
-                value: "手机「设置 › 蓝牙」› 在下方列表点击「\(viewModel.hostBluetoothName)」",
-                badge: "第 1 步",
-                badgeColor: BTScreenTheme.brandSapphire
-            )
-
-            settingPathRow(
-                label: "连接无光标",
-                value: "如连接后没有鼠标圆点，先完成下方「开启鼠标光标」；仍无效则在蓝牙中点 ⓘ「忽略此设备」重连一次",
-                badge: "常见问题",
-                badgeColor: BTScreenTheme.neutralSlate
-            )
-        }
-        .glassCard()
-    }
-
-    // MARK: - 2. Version-Specific iOS Accessibility Paths
-
-    private var virtualMouseCard: some View {
+    private var setupChecklistCard: some View {
         let menu = selectedVersion.accessibilityMenuName
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 7) {
             SectionHeaderView(
-                title: "2. 手机必改设置（\(selectedVersion.title)）",
+                title: "蓝牙连接与必改设置（\(selectedVersion.title)）",
                 subtitle: selectedVersion == .ios26AndLater
-                    ? "新版系统中原「辅助功能」已更名为「无障碍」"
+                    ? "新版系统已将「辅助功能」更名为「无障碍」"
                     : "适用于 iOS 15 至 iOS 18 系统",
                 icon: "cursorarrow.click"
             )
 
-            settingPathRow(
-                label: "开启鼠标光标",
-                value: "设置 › \(menu) › 触控 › 辅助触控 › 开启「辅助触控」",
-                badge: "必开",
-                badgeColor: BTScreenTheme.captureEmerald
-            )
+            VStack(spacing: 5) {
+                settingPathRow(
+                    label: "连接蓝牙",
+                    value: "手机「设置 › 蓝牙」底部点「\(viewModel.hostBluetoothName)」（若无光标可点 ⓘ 忽略重连）",
+                    badge: "第 1 步",
+                    badgeColor: BTScreenTheme.brandSapphire
+                )
 
-            settingPathRow(
-                label: "去掉蓝色框线",
-                value: "\(selectedVersion.fullKeyboardPath)（若开启了「切换控制」也请关闭）",
-                badge: "必关",
-                badgeColor: BTScreenTheme.warningAmber
-            )
+                settingPathRow(
+                    label: "开启鼠标光标",
+                    value: "设置 › \(menu) › 触控 › 辅助触控 › 开启「辅助触控」",
+                    badge: "必开",
+                    badgeColor: BTScreenTheme.captureEmerald
+                )
 
-            settingPathRow(
-                label: "隐藏悬浮白点",
-                value: "设置 › \(menu) › 触控 › 辅助触控 › 关闭「始终显示菜单」",
-                badge: "推荐",
-                badgeColor: BTScreenTheme.brandCyan
-            )
+                settingPathRow(
+                    label: "去掉蓝色框线",
+                    value: "\(selectedVersion.fullKeyboardPath)（若开了「切换控制」也请关闭）",
+                    badge: "必关",
+                    badgeColor: BTScreenTheme.warningAmber
+                )
 
-            settingPathRow(
-                label: "传文件侧键",
-                value: "设置 › \(menu) › 触控 › 辅助触控 › 设备 › 点「\(viewModel.hostBluetoothName)」或「自定义更多按钮…」",
-                badge: "互传用",
-                badgeColor: BTScreenTheme.brandSapphire
-            )
+                settingPathRow(
+                    label: "隐藏悬浮白点",
+                    value: "设置 › \(menu) › 触控 › 辅助触控 › 关闭「始终显示菜单」",
+                    badge: "推荐",
+                    badgeColor: BTScreenTheme.brandCyan
+                )
 
-            settingPathRow(
-                label: "减弱光标吸附",
-                value: "设置 › \(menu) › 指针控制 › 关闭「指针动画」",
-                badge: "可选",
-                badgeColor: BTScreenTheme.neutralSlate
-            )
+                settingPathRow(
+                    label: "传文件侧键",
+                    value: "设置 › \(menu) › 触控 › 辅助触控 › 设备 › 点「\(viewModel.hostBluetoothName)」绑定按钮",
+                    badge: "互传用",
+                    badgeColor: BTScreenTheme.brandSapphire
+                )
+
+                settingPathRow(
+                    label: "减弱光标吸附",
+                    value: "设置 › \(menu) › 指针控制 › 关闭「指针动画」",
+                    badge: "可选",
+                    badgeColor: BTScreenTheme.neutralSlate
+                )
+            }
         }
         .glassCard()
     }
 
-    // MARK: - 3. Shortcuts Cheat Sheet
+    // MARK: - 2. Two-Column Shortcuts Cheat Sheet
 
     private var shortcutsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeaderView(title: "3. 控制手机常用快捷键", icon: "keyboard")
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderView(title: "控制手机常用快捷键", icon: "keyboard")
 
             LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 8
+                columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                spacing: 6
             ) {
                 shortcutRow(keys: ["⌘", "C", "/", "V"], label: "手机内复制 / 粘贴 / 全选(⌘A)")
                 shortcutRow(keys: ["⌘", "⇧", "V"], label: "将电脑剪贴板粘贴到手机")
@@ -200,26 +185,26 @@ public struct IOSGuideView: View {
     private func settingPathRow(label: String, value: String, badge: String, badgeColor: Color) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Text(label)
-                .font(.system(size: 12.5, weight: .semibold))
-                .frame(width: 84, alignment: .leading)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 78, alignment: .leading)
 
             Text(value)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary.opacity(0.82))
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary.opacity(0.84))
+                .lineLimit(1)
+                .minimumScaleFactor(0.90)
 
             Spacer(minLength: 6)
 
             Text(badge)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(badgeColor)
-                .padding(.horizontal, 8)
-                .frame(height: 22)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
                 .background(Capsule().fill(badgeColor.opacity(0.12)))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(minHeight: 38)
+        .padding(.horizontal, 11)
+        .frame(height: 31)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))
@@ -232,24 +217,24 @@ public struct IOSGuideView: View {
                 ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
                     if key == "/" {
                         Text("/")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     } else {
                         KeycapView(key, compact: true)
                     }
                 }
             }
-            .frame(minWidth: 82, alignment: .leading)
+            .frame(minWidth: 78, alignment: .leading)
 
             Text(label)
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
-        .frame(height: 36)
+        .frame(height: 30)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))

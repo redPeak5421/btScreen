@@ -23,7 +23,7 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        AdaptivePageContainer {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
                 PageHeaderView(title: "设置")
 
@@ -42,14 +42,14 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 1. System Permissions (Compact when granted)
+    // MARK: - 1. System Permissions (Compact 1-row or Side-by-Side 2-column)
 
     private var permissionsCard: some View {
         let btGranted = viewModel.permissions.bluetooth == .granted
         let axGranted = viewModel.permissions.accessibility == .granted
         let allCoreGranted = btGranted && axGranted
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 8) {
             SectionHeaderView(title: "系统权限", icon: "checkmark.shield") {
                 if allCoreGranted {
                     StatusBadgePill(text: "已就绪", color: BTScreenTheme.captureEmerald, icon: "checkmark.circle.fill")
@@ -64,13 +64,13 @@ public struct SettingsView: View {
             if allCoreGranted {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(BTScreenTheme.captureEmerald)
 
-                    Text("蓝牙与辅助功能权限均已开启（若刚覆盖更新过软件且快捷键失效，可在辅助功能中将开关重开一次）")
-                        .font(.system(size: 12))
+                    Text("蓝牙与辅助功能均已开启（若更新软件后快捷键失效，打开辅助功能将开关重开一次即可）")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
 
                     Spacer(minLength: 8)
 
@@ -79,45 +79,47 @@ public struct SettingsView: View {
                     }
                     .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 11)
+                .frame(height: 34)
                 .background {
                     RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                         .fill(Color.primary.opacity(0.035))
                 }
             } else {
-                SimplePermissionRow(
-                    title: "蓝牙权限",
-                    subtitle: "用于搜索和连接手机",
-                    icon: "dot.radiowaves.left.and.right",
-                    status: viewModel.permissions.bluetooth,
-                    actionTitle: "打开设置",
-                    onAction: { viewModel.openBluetoothSettings() }
-                )
+                HStack(spacing: 10) {
+                    SimplePermissionTile(
+                        title: "蓝牙权限",
+                        subtitle: "搜索并连接手机",
+                        icon: "dot.radiowaves.left.and.right",
+                        status: viewModel.permissions.bluetooth,
+                        actionTitle: "打开设置",
+                        onAction: { viewModel.openBluetoothSettings() }
+                    )
 
-                SimplePermissionRow(
-                    title: "辅助功能权限",
-                    subtitle: "用于快捷键切换与滑过屏幕边缘控制手机",
-                    icon: "hand.point.up.left",
-                    status: viewModel.permissions.accessibility,
-                    actionTitle: "去开启",
-                    onAction: {
-                        viewModel.requestAccessibility()
-                        viewModel.openAccessibilitySettings()
-                    }
-                )
+                    SimplePermissionTile(
+                        title: "辅助功能权限",
+                        subtitle: "快捷键切换与滑屏控制",
+                        icon: "hand.point.up.left",
+                        status: viewModel.permissions.accessibility,
+                        actionTitle: "去开启",
+                        onAction: {
+                            viewModel.requestAccessibility()
+                            viewModel.openAccessibilitySettings()
+                        }
+                    )
+                }
             }
         }
         .glassCard()
     }
 
-    // MARK: - 2. Core Controls (Only the 3 essentials)
+    // MARK: - 2. Core Controls (Hotkey + Side-by-Side Speed Sliders)
 
     private var basicControlsCard: some View {
         let isCustomSpeed = abs(viewModel.settings.pointerSensitivity - 1.0) > 0.01
             || abs(viewModel.settings.scrollSensitivity - 1.0) > 0.01
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 9) {
             SectionHeaderView(title: "常用控制", icon: "slider.horizontal.3") {
                 if isCustomSpeed {
                     Button("恢复默认速度") {
@@ -140,26 +142,28 @@ public struct SettingsView: View {
                 }
             )
 
-            sliderRow(
-                title: "鼠标速度",
-                value: $viewModel.settings.pointerSensitivity,
-                tint: BTScreenTheme.brandSapphire
-            )
+            HStack(spacing: 12) {
+                sliderTile(
+                    title: "鼠标速度",
+                    value: $viewModel.settings.pointerSensitivity,
+                    tint: BTScreenTheme.brandSapphire
+                )
 
-            sliderRow(
-                title: "滚轮速度",
-                value: $viewModel.settings.scrollSensitivity,
-                tint: BTScreenTheme.brandCyan
-            )
+                sliderTile(
+                    title: "滚轮速度",
+                    value: $viewModel.settings.scrollSensitivity,
+                    tint: BTScreenTheme.brandCyan
+                )
+            }
         }
         .glassCard()
     }
 
-    // MARK: - 3. Clean Software Update Card (Zero Jargon)
+    // MARK: - 3. Clean Software Update Card (No Nested ScrollView)
 
     private var softwareUpdateCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
                 SectionHeaderView(
                     title: "软件更新",
                     subtitle: "当前版本 \(viewModel.currentAppVersionDisplay)",
@@ -167,6 +171,17 @@ public struct SettingsView: View {
                 )
 
                 Spacer(minLength: 8)
+
+                if case .upToDate(let current, _, _) = viewModel.updateStatus {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(BTScreenTheme.captureEmerald)
+                        Text("v\(current) 已是最新")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 Button {
                     viewModel.checkForUpdates(userInitiated: true)
@@ -198,27 +213,8 @@ public struct SettingsView: View {
     @ViewBuilder
     private var updateStateBody: some View {
         switch viewModel.updateStatus {
-        case .idle:
+        case .idle, .checking, .upToDate:
             EmptyView()
-
-        case .checking:
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("正在检查是否有新版本…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-
-        case .upToDate(let current, _, _):
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundStyle(BTScreenTheme.captureEmerald)
-                Text("当前 v\(current) 已是最新版本")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
 
         case .updateAvailable(let candidate):
             updateCandidateBox(candidate: candidate, mode: .available)
@@ -237,7 +233,7 @@ public struct SettingsView: View {
                 ProgressView()
                     .controlSize(.small)
                 Text("正在安装 v\(version) 并重新打开应用…")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
             }
 
         case .failed(let message):
@@ -245,7 +241,7 @@ public struct SettingsView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(BTScreenTheme.dangerCoral)
                 Text(message)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Spacer(minLength: 6)
@@ -265,7 +261,7 @@ public struct SettingsView: View {
     }
 
     private func updateCandidateBox(candidate: ReleaseUpdateCandidate, mode: UpdateVisualMode) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 StatusBadgePill(
                     text: "发现新版本 v\(candidate.version.description)",
@@ -282,20 +278,19 @@ public struct SettingsView: View {
                 Spacer(minLength: 0)
             }
 
-            if !candidate.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ScrollView {
-                    Text(candidate.releaseNotes)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(10)
-                }
-                .frame(minHeight: 60, maxHeight: 130)
-                .background {
-                    RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                        .fill(Color.black.opacity(0.04))
-                }
+            let trimmedNotes = candidate.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedNotes.isEmpty {
+                Text(trimmedNotes)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .background {
+                        RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                            .fill(Color.black.opacity(0.04))
+                    }
             }
 
             switch mode {
@@ -375,18 +370,17 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. Collapsed Advanced Settings (Optimal Defaults Pre-Configured)
+    // MARK: - 4. Collapsed Advanced Settings (No Nested ScrollView)
 
     private var advancedSettingsCard: some View {
         DisclosureGroup(isExpanded: $isAdvancedExpanded) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 Divider()
                     .padding(.top, 4)
 
-                // Pointer curve & scroll direction
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("鼠标与滚轮细节")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 8) {
@@ -397,17 +391,16 @@ public struct SettingsView: View {
 
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 8
+                        spacing: 7
                     ) {
                         toggleRow("自然滚动方向", isOn: $viewModel.settings.naturalScrolling)
                         toggleRow("横向双指滚动", isOn: $viewModel.settings.enableHorizontalScroll)
                     }
                 }
 
-                // Behavior & Multi-device
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("控制行为与多台手机")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     hotkeyRecorderRow(
@@ -424,7 +417,7 @@ public struct SettingsView: View {
 
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 8
+                        spacing: 7
                     ) {
                         toggleRow("连按三次 Esc 退出控制", isOn: $viewModel.settings.enableTripleEscExit)
                         toggleRow("显示顶部控制提示条", isOn: $viewModel.settings.showFloatingHUD)
@@ -437,10 +430,9 @@ public struct SettingsView: View {
                     }
                 }
 
-                // Maintenance & Diagnostics
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("排障与辅助工具")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 8) {
@@ -478,26 +470,23 @@ public struct SettingsView: View {
                             }
                             .padding(.top, 4)
 
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 4) {
-                                    ForEach(viewModel.diagnosticLogs.reversed()) { entry in
-                                        Text("[\(Self.timeFormatter.string(from: entry.timestamp))] \(entry.message)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
+                            VStack(alignment: .leading, spacing: 3.5) {
+                                ForEach(Array(viewModel.diagnosticLogs.suffix(25).reversed())) { entry in
+                                    Text("[\(Self.timeFormatter.string(from: entry.timestamp))] \(entry.message)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .padding(8)
                             }
-                            .frame(height: 120)
+                            .padding(8)
                             .background {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color.black.opacity(0.05))
                             }
                         }
                     } label: {
-                        Text("查看运行记录（\(viewModel.diagnosticLogs.count) 条）")
+                        Text("查看最近运行记录（共 \(viewModel.diagnosticLogs.count) 条）")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -511,7 +500,7 @@ public struct SettingsView: View {
                 icon: "gearshape.2"
             )
         }
-        .glassCard()
+        .glassCard(padding: 12)
     }
 
     // MARK: - Reusable Controls
@@ -526,21 +515,21 @@ public struct SettingsView: View {
         let isRecordingThis = recordingTarget == target
         return HStack(spacing: 10) {
             Text(label)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 72, alignment: .leading)
+                .frame(width: 66, alignment: .leading)
 
             if isRecordingThis {
                 HStack(spacing: 6) {
                     StatusPulseDot(color: BTScreenTheme.brandCyan, isPulsing: true, size: 6.5)
                         .frame(width: 12, height: 12)
                     Text(recorderHint ?? "按下新组合键（含 ⌃/⌥/⌘），按 Esc 取消")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(recorderHint == nil ? BTScreenTheme.brandSapphire : BTScreenTheme.warningAmber)
                         .lineLimit(1)
                 }
             } else {
-                HotkeyKeycapsView(combo: combo, style: .standard)
+                HotkeyKeycapsView(combo: combo, style: .standard, compact: true)
             }
 
             Spacer(minLength: 8)
@@ -559,7 +548,7 @@ public struct SettingsView: View {
                     .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 11)
         .frame(height: BTScreenTheme.rowHeight)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
@@ -567,22 +556,29 @@ public struct SettingsView: View {
         }
     }
 
-    private func sliderRow(title: String, value: Binding<Double>, tint: Color) -> some View {
-        HStack(spacing: 12) {
+    private func sliderTile(title: String, value: Binding<Double>, tint: Color) -> some View {
+        HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .frame(width: 72, alignment: .leading)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 56, alignment: .leading)
 
             Slider(value: value, in: 0.2...3.0, step: 0.1)
                 .tint(tint)
+                .controlSize(.small)
 
             Text(String(format: "%.1f×", value.wrappedValue))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(tint)
-                .frame(width: 46, height: 22)
+                .frame(width: 42, height: 21)
                 .background(Capsule().fill(tint.opacity(0.12)))
         }
-        .frame(height: 30)
+        .padding(.horizontal, 11)
+        .frame(height: 36)
+        .frame(maxWidth: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        }
     }
 
     private func curveSegment(_ curve: PointerAccelerationCurve) -> some View {
@@ -593,10 +589,10 @@ public struct SettingsView: View {
             }
         } label: {
             Text(shortCurveTitle(curve))
-                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? BTScreenTheme.brandSapphire : .primary)
                 .frame(maxWidth: .infinity)
-                .frame(height: 34)
+                .frame(height: 32)
                 .background {
                     RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                         .fill(isSelected ? BTScreenTheme.brandSapphire.opacity(0.11) : Color.primary.opacity(0.035))
@@ -623,7 +619,7 @@ public struct SettingsView: View {
     private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 6)
@@ -632,8 +628,8 @@ public struct SettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
+        .padding(.horizontal, 11)
+        .frame(height: 34)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))
@@ -743,9 +739,9 @@ public struct SettingsView: View {
     }()
 }
 
-// MARK: - Compact Permission Row
+// MARK: - Compact Side-by-Side Permission Tile
 
-private struct SimplePermissionRow: View {
+private struct SimplePermissionTile: View {
     let title: String
     let subtitle: String
     let icon: String
@@ -766,34 +762,37 @@ private struct SimplePermissionRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(accent.opacity(0.13))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(accent)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
                     Text(title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                     StatusBadgePill(text: isGranted ? "已开启" : "需开启", color: accent)
                 }
                 Text(subtitle)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             Button(isGranted ? "查看" : actionTitle, action: onAction)
                 .buttonStyle(TactilePillButtonStyle(variant: isGranted ? .secondary : .primary, compact: true))
         }
-        .padding(.horizontal, 12)
-        .frame(height: 54)
+        .padding(.horizontal, 10)
+        .frame(height: 48)
+        .frame(maxWidth: .infinity)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))

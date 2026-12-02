@@ -558,6 +558,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var isRecordingHotkey: Bool = false
     @Published public private(set) var transferStatus: TransferStatus = .idle
     @Published public private(set) var activeNormalizedShadowCursor: CGPoint? = nil
+    @Published public private(set) var liveMacNormalizedCursor: CGPoint? = nil
     @Published public private(set) var updateStatus: SoftwareUpdateStatus = .idle
     @Published public var requestedSidebarSection: SidebarSection? = nil
 
@@ -1522,10 +1523,23 @@ public final class AppViewModel: ObservableObject {
 
     // MARK: - Spatial Display Canvas & Seamless File/Clipboard Actions
 
-    public var macScreenAspectRatio: CGFloat {
+    public var macScreenLogicalSize: CGSize {
         let bounds = CGDisplayBounds(CGMainDisplayID())
-        guard bounds.height > 1 else { return 16.0 / 10.0 }
-        return bounds.width / bounds.height
+        return CGSize(width: max(bounds.width, 800), height: max(bounds.height, 600))
+    }
+
+    public var macScreenPhysicalSizeMM: CGSize {
+        let mm = CGDisplayScreenSize(CGMainDisplayID())
+        if mm.width >= 80, mm.height >= 60 {
+            return mm
+        }
+        // Fallback to 16" MacBook Pro physical size if headless/virtual display reports zero mm
+        return CGSize(width: 344.2, height: 222.5)
+    }
+
+    public var macScreenAspectRatio: CGFloat {
+        let size = macScreenLogicalSize
+        return size.width / max(size.height, 1)
     }
 
     public var canvasDeviceItems: [CanvasDeviceItem] {
@@ -1911,6 +1925,8 @@ public final class AppViewModel: ObservableObject {
         dy: Double,
         isLeftDragging: Bool
     ) {
+        syncLiveMacNormalizedCursor(location: location)
+
         guard connectionState.isConnected else {
             if currentEdgeDragHit != nil {
                 currentEdgeDragHit = nil
@@ -1950,9 +1966,39 @@ public final class AppViewModel: ObservableObject {
             if settings.primaryDeviceID != deviceID {
                 settings.primaryDeviceID = deviceID
             }
+            liveMacNormalizedCursor = nil
             syncNormalizedShadowCursor()
             inputCapture.enterCaptureAtEdge(anchorPoint: CGPoint(x: anchorMacX, y: anchorMacY))
         }
+    }
+
+    public func refreshLiveMacCursorIfVisible() {
+        guard !isCapturing, let loc = CGEvent(source: nil)?.location else { return }
+        syncLiveMacNormalizedCursor(location: loc)
+    }
+
+    private func syncLiveMacNormalizedCursor(location: CGPoint) {
+        guard !isCapturing else {
+            if liveMacNormalizedCursor != nil {
+                liveMacNormalizedCursor = nil
+            }
+            return
+        }
+        // Only publish live Mac cursor coordinates when a normal app window is open on screen
+        let hasVisibleMainWindow = NSApplication.shared.windows.contains {
+            $0.isVisible && $0.level == .normal
+        }
+        guard hasVisibleMainWindow else { return }
+
+        let rect = displayRouter.macScreenRect
+        guard rect.width > 1, rect.height > 1 else { return }
+        let u = min(max((location.x - rect.minX) / rect.width, 0.0), 1.0)
+        let v = min(max((location.y - rect.minY) / rect.height, 0.0), 1.0)
+        let next = CGPoint(x: u, y: v)
+        if let prev = liveMacNormalizedCursor, hypot(next.x - prev.x, next.y - prev.y) < 0.01 {
+            return
+        }
+        liveMacNormalizedCursor = next
     }
 
     private static func readDraggedFileURLs() -> [URL] {
@@ -1974,6 +2020,7 @@ public final class AppViewModel: ObservableObject {
             width: max(cgBounds.width, 800),
             height: max(cgBounds.height, 600)
         )
+        let physMM = macScreenPhysicalSizeMM
         let savedByID = Dictionary(uniqueKeysWithValues: settings.savedDevices.map { ($0.id, $0) })
         let deviceConfigs = deviceListEntries.map { entry in
             (
@@ -1983,7 +2030,11 @@ public final class AppViewModel: ObservableObject {
                 placement: savedByID[entry.id]?.placement ?? DeviceScreenPlacement()
             )
         }
-        displayRouter.configure(macScreen: macRect, devices: deviceConfigs)
+        displayRouter.configure(
+            macScreen: macRect,
+            macPhysicalSizeMM: (width: Double(physMM.width), height: Double(physMM.height)),
+            devices: deviceConfigs
+        )
 
         let onlineStubSpecs: [(id: String, alias: String, index: Int)] = deviceListEntries
             .filter(\.isConnected)
@@ -2060,6 +2111,7 @@ public final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 self.isCapturing = capturing
                 if capturing {
+                    self.liveMacNormalizedCursor = nil
                     if self.displayRouter.activeDeviceID == nil, let primary = self.resolvedPrimaryDeviceID {
                         self.displayRouter.enterDeviceExplicitly(deviceID: primary)
                     }
@@ -2070,6 +2122,7 @@ public final class AppViewModel: ObservableObject {
                 } else {
                     self.displayRouter.exitToMac()
                     self.activeNormalizedShadowCursor = nil
+                    self.refreshLiveMacCursorIfVisible()
                     self.pipeline.releaseAllAsync()
                     self.lastExitReason = reason
                     let reasonText = reason?.rawValue ?? "已停止"

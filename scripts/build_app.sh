@@ -15,8 +15,8 @@ SHORTCUTS_BUILD_DIR="$BUILD_DIR/Shortcuts"
 STUB_NAME="BTScreenDeviceStub"
 BUNDLE_ID="com.btscreen.app"
 STUB_BUNDLE_ID="com.btscreen.devicestub.helper"
-APP_VERSION="${APP_VERSION:-1.3.3}"
-BUILD_NUMBER="${BUILD_NUMBER:-7}"
+APP_VERSION="${APP_VERSION:-1.3.4}"
+BUILD_NUMBER="${BUILD_NUMBER:-8}"
 GITHUB_REPO="${GITHUB_REPO:-redPeak5421/btScreen}"
 UNIVERSAL_BUILD="${UNIVERSAL_BUILD:-0}"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
@@ -44,9 +44,9 @@ else
 fi
 
 cd "$ROOT_DIR"
-swift build -c release "${ARCH_ARGS[@]}"
+swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
 
-BIN_DIR="$(swift build -c release "${ARCH_ARGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 EXECUTABLE_SRC="$BIN_DIR/$APP_NAME"
 STUB_EXECUTABLE_SRC="$BIN_DIR/$STUB_NAME"
 

@@ -341,8 +341,8 @@ public enum ScreenEdge: String, CaseIterable, Codable, Sendable {
 }
 
 public enum DeviceFormFactorPreset: String, CaseIterable, Codable, Sendable {
-    case iphone = "iphone" // 393 × 852 logical pt
-    case ipad   = "ipad"   // 820 × 1180 logical pt
+    case iphone = "iphone" // 393 × 852 logical pt · ~65.5 × 142.2 mm active screen
+    case ipad   = "ipad"   // 820 × 1180 logical pt · ~166.0 × 240.0 mm active screen
 
     public var displayName: String {
         switch self {
@@ -364,6 +364,22 @@ public enum DeviceFormFactorPreset: String, CaseIterable, Codable, Sendable {
         case .ipad:   return 1180.0
         }
     }
+
+    /// Approximate physical active screen width in millimeters (portrait).
+    public var physicalWidthMM: Double {
+        switch self {
+        case .iphone: return 65.5
+        case .ipad:   return 166.0
+        }
+    }
+
+    /// Approximate physical active screen height in millimeters (portrait).
+    public var physicalHeightMM: Double {
+        switch self {
+        case .iphone: return 142.2
+        case .ipad:   return 240.0
+        }
+    }
 }
 
 /// Spatial placement of a mobile screen docked against `"mac"` or another `SavedDeviceRecord.id`.
@@ -374,17 +390,44 @@ public struct DeviceScreenPlacement: Equatable, Codable, Sendable {
     public var edge: ScreenEdge
     public var offsetRatio: Double // 0.0 ... 1.0 along shared edge (0.5 = centered)
     public var preset: DeviceFormFactorPreset
+    public var isLandscape: Bool
 
     public init(
         anchorID: String = Self.macAnchorID,
         edge: ScreenEdge = .right,
         offsetRatio: Double = 0.5,
-        preset: DeviceFormFactorPreset = .iphone
+        preset: DeviceFormFactorPreset = .iphone,
+        isLandscape: Bool = false
     ) {
         self.anchorID = anchorID
         self.edge = edge
         self.offsetRatio = min(max(offsetRatio, 0.0), 1.0)
         self.preset = preset
+        self.isLandscape = isLandscape
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.anchorID = try c.decodeIfPresent(String.self, forKey: .anchorID) ?? Self.macAnchorID
+        self.edge = try c.decodeIfPresent(ScreenEdge.self, forKey: .edge) ?? .right
+        let rawRatio = try c.decodeIfPresent(Double.self, forKey: .offsetRatio) ?? 0.5
+        self.offsetRatio = min(max(rawRatio, 0.0), 1.0)
+        self.preset = try c.decodeIfPresent(DeviceFormFactorPreset.self, forKey: .preset) ?? .iphone
+        self.isLandscape = try c.decodeIfPresent(Bool.self, forKey: .isLandscape) ?? false
+    }
+
+    /// Internal iOS/iPadOS pointer travel bounds `(width, height)` accounting for orientation.
+    public var logicalPointerSize: (width: Double, height: Double) {
+        isLandscape
+            ? (width: preset.logicalHeight, height: preset.logicalWidth)
+            : (width: preset.logicalWidth, height: preset.logicalHeight)
+    }
+
+    /// Physical active screen dimensions `(width, height)` in millimeters accounting for orientation.
+    public var physicalSizeMM: (width: Double, height: Double) {
+        isLandscape
+            ? (width: preset.physicalHeightMM, height: preset.physicalWidthMM)
+            : (width: preset.physicalWidthMM, height: preset.physicalHeightMM)
     }
 }
 
