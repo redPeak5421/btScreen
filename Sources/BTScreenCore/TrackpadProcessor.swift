@@ -3,7 +3,13 @@ import Foundation
 /// Transforms macOS trackpad / mouse pointer and scroll deltas into smooth, spec-clamped
 /// Bluetooth HID relative pointer packets with sub-pixel accumulation and acceleration curves.
 public final class TrackpadProcessor {
-    /// Continuous trackpad scroll pixels needed to emit one HID wheel step at 1.0x sensitivity.
+    /// Base pointer speed calibration factor (halved so `pointerSensitivity == 1.0` matches the comfortable 1x speed).
+    public static let basePointerScale: Double = 0.5
+
+    /// Base scroll speed calibration factor (halved so `scrollSensitivity == 1.0` matches the comfortable 1x speed).
+    public static let baseScrollScale: Double = 0.5
+
+    /// Continuous trackpad scroll pixels needed to emit one HID wheel step before baseScrollScale.
     private static let continuousScrollPixelsPerTick: Double = 8.0
 
     /// Maximum magnitude per HID Int8 report axis (matching HID descriptor Logical Min/Max -127..127).
@@ -34,7 +40,7 @@ public final class TrackpadProcessor {
 
         let magnitude = hypot(dx, dy)
         let gain = accelerationGain(for: magnitude, curve: settings.accelerationCurve)
-        let scale = settings.pointerSensitivity * gain
+        let scale = settings.pointerSensitivity * Self.basePointerScale * gain
 
         remainderX += dx * scale
         remainderY += dy * scale
@@ -55,7 +61,7 @@ public final class TrackpadProcessor {
         guard deltaX.isFinite, deltaY.isFinite else { return [] }
         let polarity: Double = settings.naturalScrolling ? 1.0 : -1.0
         let divisor: Double = isContinuous ? Self.continuousScrollPixelsPerTick : 1.0
-        let factor = (settings.scrollSensitivity * polarity) / divisor
+        let factor = (settings.scrollSensitivity * Self.baseScrollScale * polarity) / divisor
 
         scrollAccumulatorV += deltaY * factor
         if settings.enableHorizontalScroll {

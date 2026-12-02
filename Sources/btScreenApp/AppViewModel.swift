@@ -518,6 +518,7 @@ private final class OfflineShortcutFlagBox: @unchecked Sendable {
 @MainActor
 public final class AppViewModel: ObservableObject {
     private static let settingsStorageKey = "com.btscreen.settings.v1"
+    private static let speedCalibrationV2Key = "com.btscreen.speedCalibration.v2"
     private static let maxDiagnosticEntries = 120
 
     // Persisted local-only preferences
@@ -670,7 +671,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     public var isBluetoothPoweredOn: Bool {
-        isSimulatedMode ? true : classicTransport.isBluetoothPoweredOn
+        isSimulatedMode ? true : bleTransport.isBluetoothPoweredOn
     }
 
     public var activeDeviceName: String {
@@ -824,7 +825,7 @@ public final class AppViewModel: ObservableObject {
         reconfigureDisplayRouterAndStubs()
         startInputMonitoringIfPossible()
 
-        if settings.autoAdvertiseOnLaunch && isBluetoothPoweredOn {
+        if settings.autoAdvertiseOnLaunch {
             startAdvertising()
         }
 
@@ -870,19 +871,12 @@ public final class AppViewModel: ObservableObject {
     // MARK: - Transport & Connection Actions
 
     public func startAdvertising() {
-        if !isSimulatedMode && !classicTransport.isBluetoothPoweredOn {
-            let msg = "Mac 蓝牙未开启，请先在系统设置中打开蓝牙"
-            lastStatusMessage = msg
-            appendLog(.bluetooth, msg)
-            return
-        }
-
         do {
             try activeTransport.startAdvertising()
             lastStatusMessage = isSimulatedMode
                 ? "模拟模式：正在广播虚拟蓝牙键鼠，即将自动连接演示设备"
-                : "已开启蓝牙广播，请在手机「设置 › 蓝牙」中点击「\(hostBluetoothName)」连接"
-            appendLog(.bluetooth, "已开启蓝牙广播（名称：\(hostBluetoothName)）")
+                : "已开启蓝牙广播，请在手机「设置 › 蓝牙」最底部点击「\(hostBluetoothName)」（或「btScreen」）连接"
+            appendLog(.bluetooth, "请求开启蓝牙键鼠广播（名称：\(hostBluetoothName)）")
         } catch {
             let msg = "无法开启蓝牙广播：\(error.localizedDescription)"
             lastStatusMessage = msg
@@ -2021,8 +2015,8 @@ public final class AppViewModel: ObservableObject {
             if case .mouseMove(let dx, let dy) = event {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCapturing, self.settings.enableEdgeTransition else { return }
-                    let scaledDx = dx * self.settings.pointerSensitivity
-                    let scaledDy = dy * self.settings.pointerSensitivity
+                    let scaledDx = dx * self.settings.pointerSensitivity * TrackpadProcessor.basePointerScale
+                    let scaledDy = dy * self.settings.pointerSensitivity * TrackpadProcessor.basePointerScale
                     let action = self.displayRouter.processCapturedRelativeMove(dx: scaledDx, dy: scaledDy)
                     switch action {
                     case .none:
@@ -2115,6 +2109,7 @@ public final class AppViewModel: ObservableObject {
     private func handleTransportStateChanged(_ newState: TransportConnectionState) {
         let wasConnected = connectionState.isConnected
         connectionState = newState
+        refreshPermissions()
 
         switch newState {
         case .idle:
@@ -2308,9 +2303,18 @@ public final class AppViewModel: ObservableObject {
 
     private static func loadSettings() -> BTScreenSettings {
         guard let data = UserDefaults.standard.data(forKey: settingsStorageKey),
-              let decoded = try? JSONDecoder().decode(BTScreenSettings.self, from: data)
+              var decoded = try? JSONDecoder().decode(BTScreenSettings.self, from: data)
         else {
+            UserDefaults.standard.set(true, forKey: speedCalibrationV2Key)
             return .default
+        }
+        if !UserDefaults.standard.bool(forKey: speedCalibrationV2Key) {
+            decoded.pointerSensitivity = 1.0
+            decoded.scrollSensitivity = 1.0
+            UserDefaults.standard.set(true, forKey: speedCalibrationV2Key)
+            if let migratedData = try? JSONEncoder().encode(decoded) {
+                UserDefaults.standard.set(migratedData, forKey: settingsStorageKey)
+            }
         }
         return decoded
     }

@@ -50,7 +50,7 @@
 ./scripts/package_release.sh
 
 # 4. 打包并一键发布新版本至 GitHub Releases（供软件内部升级自动拉取）
-./scripts/publish_release.sh 1.3.1
+./scripts/publish_release.sh 1.3.2
 
 # 5. 运行全量单元测试
 swift test

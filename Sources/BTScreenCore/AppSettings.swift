@@ -181,7 +181,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
     }
 
     public static let `default` = BTScreenSettings(
-        pointerSensitivity: 1.25,
+        pointerSensitivity: 1.0,
         accelerationCurve: .smooth,
         scrollSensitivity: 1.0,
         naturalScrolling: true,

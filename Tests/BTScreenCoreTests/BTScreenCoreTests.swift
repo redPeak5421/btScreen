@@ -334,11 +334,15 @@ struct BTScreenCoreTests {
     @Test("TrackpadProcessor splits large deltas without losing pixels")
     func trackpadProcessorSplitsLargeDeltasWithoutLoss() {
         var settings = BTScreenSettings.default
-        settings.pointerSensitivity = 1.0
+        #expect(settings.pointerSensitivity == 1.0)
+        #expect(settings.scrollSensitivity == 1.0)
+        #expect(TrackpadProcessor.basePointerScale == 0.5)
+        #expect(TrackpadProcessor.baseScrollScale == 0.5)
         settings.accelerationCurve = .linear
 
         let processor = TrackpadProcessor(settings: settings)
-        let packets = processor.processMove(dx: 300.0, dy: -260.0)
+        // At default 1.0x sensitivity, basePointerScale (0.5) maps 600 -> 300 and -520 -> -260
+        let packets = processor.processMove(dx: 600.0, dy: -520.0)
 
         #expect(packets.count == 3)
         for packet in packets {
@@ -360,16 +364,17 @@ struct BTScreenCoreTests {
 
         let processor = TrackpadProcessor(settings: settings)
 
-        #expect(processor.processMove(dx: 0.4, dy: -0.4).isEmpty)
-        #expect(processor.processMove(dx: 0.4, dy: -0.4).isEmpty)
+        // 0.8 * 0.5 basePointerScale = 0.4 per step
+        #expect(processor.processMove(dx: 0.8, dy: -0.8).isEmpty)
+        #expect(processor.processMove(dx: 0.8, dy: -0.8).isEmpty)
 
-        let third = processor.processMove(dx: 0.4, dy: -0.4)
+        let third = processor.processMove(dx: 0.8, dy: -0.8)
         #expect(third.count == 1)
         #expect(third[0].dx == 1)
         #expect(third[0].dy == -1)
 
         processor.reset()
-        #expect(processor.processMove(dx: 0.8, dy: 0.0).isEmpty)
+        #expect(processor.processMove(dx: 1.6, dy: 0.0).isEmpty)
     }
 
     @Test("TrackpadProcessor acceleration curves behave distinctly")
@@ -386,8 +391,8 @@ struct BTScreenCoreTests {
             return total
         }
 
-        let slowPrecise = totalMove(curve: .precise, dx: 1.5)
-        let slowLinear = totalMove(curve: .linear, dx: 1.5)
+        let slowPrecise = totalMove(curve: .precise, dx: 2.0)
+        let slowLinear = totalMove(curve: .linear, dx: 2.0)
         #expect(slowPrecise < slowLinear)
 
         let fastSmooth = totalMove(curve: .smooth, dx: 20.0)
@@ -404,22 +409,23 @@ struct BTScreenCoreTests {
 
         let processor = TrackpadProcessor(settings: settings)
 
-        #expect(processor.processScroll(deltaX: 4.0, deltaY: 4.0, isContinuous: true).isEmpty)
-        let naturalContinuous = processor.processScroll(deltaX: 4.0, deltaY: 4.0, isContinuous: true)
+        // Continuous scroll: 8.0 * 0.5 / 8.0 = 0.5 per step -> 2 steps emit 1 wheel tick
+        #expect(processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true).isEmpty)
+        let naturalContinuous = processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true)
         #expect(naturalContinuous.count == 1)
         #expect(naturalContinuous[0].wheelV == 1)
         #expect(naturalContinuous[0].wheelH == 1)
 
         settings.naturalScrolling = false
         processor.updateSettings(settings)
-        let classicDiscrete = processor.processScroll(deltaX: 2.0, deltaY: 3.0, isContinuous: false)
+        let classicDiscrete = processor.processScroll(deltaX: 4.0, deltaY: 6.0, isContinuous: false)
         #expect(classicDiscrete.count == 1)
         #expect(classicDiscrete[0].wheelV == -3)
         #expect(classicDiscrete[0].wheelH == -2)
 
         settings.enableHorizontalScroll = false
         processor.updateSettings(settings)
-        let verticalOnly = processor.processScroll(deltaX: 5.0, deltaY: 2.0, isContinuous: false)
+        let verticalOnly = processor.processScroll(deltaX: 10.0, deltaY: 4.0, isContinuous: false)
         #expect(verticalOnly.count == 1)
         #expect(verticalOnly[0].wheelV == -2)
         #expect(verticalOnly[0].wheelH == 0)

@@ -168,10 +168,24 @@ public struct ConnectionView: View {
                                         ? "pause.circle"
                                         : "antenna.radiowaves.left.and.right"
                                 )
-                                Text(viewModel.isAdvertising ? "暂停等待连接" : "开启手机连接")
+                                Text(viewModel.isAdvertising ? "暂停等待" : "开启手机连接")
                             }
                         }
                         .buttonStyle(TactilePillButtonStyle(variant: viewModel.isAdvertising ? .secondary : .primary))
+
+                        if viewModel.isAdvertising {
+                            Button("刷新广播") {
+                                viewModel.restartAdvertising()
+                            }
+                            .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                        }
+
+                        if case .error = viewModel.connectionState {
+                            Button("蓝牙权限设置") {
+                                viewModel.openBluetoothSettings()
+                            }
+                            .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                        }
 
                         Button("手机设置指南") {
                             onOpenGuide()
@@ -339,7 +353,7 @@ public struct ConnectionView: View {
         case .idle:
             return "尚未开启手机连接"
         case .advertising:
-            return "请在手机蓝牙中点击「\(viewModel.hostBluetoothName)」"
+            return "在手机蓝牙点「\(viewModel.hostBluetoothName)」（或「btScreen」）"
         case .connecting:
             return "正在连接手机…"
         case .connected:
@@ -358,9 +372,9 @@ public struct ConnectionView: View {
         }
         switch viewModel.connectionState {
         case .idle:
-            return "点击下方「开启手机连接」，然后在手机「设置 › 蓝牙」中选择本机即可"
+            return "点击下方「开启手机连接」，然后在手机「设置 › 蓝牙」最底部点击本机名称连接"
         case .advertising:
-            return "首次连接后，建议点右侧「手机设置指南」开启辅助触控鼠标光标"
+            return "无需在电脑端搜索手机：请打开手机「设置 › 蓝牙」拉到底部「其他设备」点击连接"
         case .connecting:
             return "正在与手机建立连接，请稍候"
         case .connected:

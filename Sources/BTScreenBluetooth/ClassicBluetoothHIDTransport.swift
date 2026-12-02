@@ -1,5 +1,6 @@
 import Foundation
 import IOBluetooth
+import SystemConfiguration
 import os
 import BTScreenCore
 
@@ -59,6 +60,12 @@ public final class ClassicBluetoothHIDTransport: NSObject, HIDTransport, IOBluet
 
     /// The real Bluetooth name that nearby iPhones see in `Settings -> Bluetooth`.
     public var hostBluetoothName: String {
+        if let scName = SCDynamicStoreCopyComputerName(nil, nil) as String? {
+            let trimmed = scName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
         if let name = IOBluetoothHostController.default()?.nameAsString()?.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty {
             return name

@@ -109,6 +109,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         withLock { _isBLEAdvertising }
     }
 
+    public var isBluetoothPoweredOn: Bool {
+        withLock { _isPoweredOn }
+    }
+
     /// Name actually placed in the BLE advertisement (note: macOS overrides GAP name with host computer name).
     public var advertisedLocalName: String {
         withLock { _localName }
@@ -132,6 +136,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var _channels = SubscribedChannels()
     private var _connectedPeers: [ConnectedHIDPeer] = []
     private var _isBLEAdvertising = false
+    private var _isPoweredOn = true
     private var _isDescriptorFresh = false
 
     private var manager: CBPeripheralManager?
@@ -1001,18 +1006,24 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
 
     public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        withLock {
+            _isPoweredOn = (peripheral.state == .poweredOn)
+        }
         switch peripheral.state {
         case .poweredOn:
-            emitLog("CoreBluetooth 已就绪，开始注册 BLE HID 服务（虚拟鼠标 + 键盘）。")
+            emitLog("CoreBluetooth 已就绪，开始注册蓝牙键鼠服务。")
             if wantsAdvertising { prepareAndAdvertise() }
         case .poweredOff:
-            transition(.error(message: "本机蓝牙已关闭，请在菜单栏开启蓝牙。"))
-            emitLog("蓝牙已关闭。")
+            setBLEAdvertisingFlag(false)
+            transition(.error(message: "电脑蓝牙已关闭，请在屏幕右上角控制中心打开蓝牙。"))
+            emitLog("电脑蓝牙已关闭。")
         case .unauthorized:
-            transition(.error(message: "btScreen 尚未获得蓝牙权限，请在「系统设置 → 隐私与安全性 → 蓝牙」中允许。"))
+            setBLEAdvertisingFlag(false)
+            transition(.error(message: "尚未获得蓝牙权限，请在「系统设置 › 隐私与安全性 › 蓝牙」中开启 btScreen。"))
             emitLog("蓝牙权限未授权。")
         case .unsupported:
-            transition(.error(message: "当前 Mac 不支持 BLE 外设模式。"))
+            setBLEAdvertisingFlag(false)
+            transition(.error(message: "当前电脑硬件不支持低功耗蓝牙外设模式。"))
         default:
             break
         }

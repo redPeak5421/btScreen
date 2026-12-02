@@ -114,8 +114,19 @@ public struct SettingsView: View {
     // MARK: - 2. Core Controls (Only the 3 essentials)
 
     private var basicControlsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeaderView(title: "常用控制", icon: "slider.horizontal.3")
+        let isCustomSpeed = abs(viewModel.settings.pointerSensitivity - 1.0) > 0.01
+            || abs(viewModel.settings.scrollSensitivity - 1.0) > 0.01
+
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionHeaderView(title: "常用控制", icon: "slider.horizontal.3") {
+                if isCustomSpeed {
+                    Button("恢复默认速度") {
+                        viewModel.settings.pointerSensitivity = 1.0
+                        viewModel.settings.scrollSensitivity = 1.0
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                }
+            }
 
             hotkeyRecorderRow(
                 label: "切换控制",
@@ -562,7 +573,7 @@ public struct SettingsView: View {
                 .font(.system(size: 12.5, weight: .semibold))
                 .frame(width: 72, alignment: .leading)
 
-            Slider(value: value, in: 0.3...3.0, step: 0.05)
+            Slider(value: value, in: 0.2...3.0, step: 0.1)
                 .tint(tint)
 
             Text(String(format: "%.1f×", value.wrappedValue))
