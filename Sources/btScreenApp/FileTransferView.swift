@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import SwiftUI
 import UniformTypeIdentifiers
 import BTScreenCore
@@ -56,7 +57,7 @@ public struct FileTransferView: View {
 
     @State private var isDropTargeted = false
     @State private var isSetupCardExpanded = true
-    @State private var isEndpointFooterExpanded = false
+    @State private var isAdvancedExpanded = false
     @State private var copiedEndpointTag: String?
 
     // 2-second hands-free side-button pairing countdown
@@ -110,7 +111,7 @@ public struct FileTransferView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
-                PageHeaderView(title: "无感互传") {
+                PageHeaderView(title: "文件互传") {
                     StatusBadgePill(
                         text: state.statusBadgeText,
                         color: statusAccentColor,
@@ -120,6 +121,7 @@ public struct FileTransferView: View {
 
                 transferAndClipboardCard
                 shortcutSetupAndPairingCard
+                advancedTransferCard
             }
             .padding(BTScreenTheme.pagePadding)
         }
@@ -134,12 +136,12 @@ public struct FileTransferView: View {
     private var transferAndClipboardCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeaderView(
-                title: "文件投送与跨机粘贴",
-                subtitle: "蓝牙脉冲唤醒 · 局域网满速直传",
+                title: "传文件与剪贴板",
+                subtitle: "确保电脑与手机连接同一 Wi‑Fi（或手机个人热点）",
                 icon: "paperplane.fill"
             ) {
                 StatusBadgePill(
-                    text: state.isConnected ? "蓝牙在线" : "未连接",
+                    text: state.isConnected ? "手机已连接" : "手机未连接",
                     color: state.isConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.neutralSlate,
                     icon: state.isConnected ? "checkmark.circle.fill" : "iphone.slash"
                 )
@@ -147,13 +149,7 @@ public struct FileTransferView: View {
 
             fileDropZone
 
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 10
-            ) {
-                clipboardSyncActionTile
-                transferToggleRow("接管时启用 ⌘⇧V 跨机粘贴", isOn: $enableCrossDevicePaste)
-            }
+            clipboardSyncActionTile
         }
         .glassCard(
             highlighted: isDropTargeted || state.isBusy,
@@ -173,22 +169,22 @@ public struct FileTransferView: View {
             ZStack {
                 Circle()
                     .fill(accent.opacity(isDropTargeted ? 0.22 : 0.12))
-                    .frame(width: 52, height: 52)
+                    .frame(width: 50, height: 50)
 
                 Image(
                     systemName: isDropTargeted
                         ? "arrow.down.doc.fill"
                         : (state.isCompleted ? "checkmark.circle.fill" : "tray.and.arrow.up.fill")
                 )
-                .font(.system(size: 21, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(accent)
-                .scaleEffect(isDropTargeted ? 1.10 : 1.0)
+                .scaleEffect(isDropTargeted ? 1.08 : 1.0)
                 .animation(.easeOut(duration: 0.15), value: isDropTargeted)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text("发往：\(state.targetDeviceName)")
+                    Text("发送到：\(state.targetDeviceName)")
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -200,7 +196,7 @@ public struct FileTransferView: View {
                     }
                 }
 
-                Text(isDropTargeted ? "松手立即投送文件至手机" : state.statusDetail)
+                Text(isDropTargeted ? "松开鼠标即可发送到手机" : state.statusDetail)
                     .font(.system(size: 12))
                     .foregroundStyle(isDropTargeted ? BTScreenTheme.captureEmerald : .secondary)
                     .lineLimit(2)
@@ -214,13 +210,13 @@ public struct FileTransferView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("选择文件投送")
+                    Text("选择文件")
                 }
             }
             .buttonStyle(TactilePillButtonStyle(variant: .primary))
         }
         .padding(.horizontal, 18)
-        .frame(height: 108)
+        .frame(height: 102)
         .frame(maxWidth: .infinity)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius + 2, style: .continuous)
@@ -255,7 +251,7 @@ public struct FileTransferView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(BTScreenTheme.captureEmerald)
 
-                Text("同步剪贴板到手机 (⌘⇧V)")
+                Text("将电脑剪贴板内容粘贴到手机（控制手机时可直接按 ⌘⇧V）")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -281,7 +277,7 @@ public struct FileTransferView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Card 2: First-Time Shortcut Provisioning & Side-Button Pairing
+    // MARK: - Card 2: Simplified 2-Step First-Time Setup (QR Code + Side-Button Pairing)
 
     private var shortcutSetupAndPairingCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -291,9 +287,9 @@ public struct FileTransferView: View {
                 }
             } label: {
                 SectionHeaderView(
-                    title: "首次快捷指令写入与侧键对码",
-                    subtitle: "配一次永久无感触发",
-                    icon: "wand.and.stars"
+                    title: "首次配对设置（只需一次）",
+                    subtitle: "扫码添加快捷指令并绑定侧键，后续自动无感触发",
+                    icon: "qrcode.viewfinder"
                 ) {
                     Image(systemName: isSetupCardExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
@@ -304,139 +300,70 @@ public struct FileTransferView: View {
             .buttonStyle(.plain)
 
             if isSetupCardExpanded {
-                offlineTemplateModeRow
-
-                stepOneShortcutProvisioningSection
-
+                stepOneQRAndAirDropSection
                 stepTwoSideButtonPairingSection
-
-                endpointAndKeyCollapsibleFooter
             }
         }
         .glassCard()
     }
 
-    private var offlineTemplateModeRow: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("无 Apple ID 通用模板模式")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Text("已登 Apple ID 自动直签；无 Apple ID 用预签名模板+蓝牙自动填地址")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            Toggle("", isOn: $forceOfflineShortcutTemplate)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .fill(
-                    forceOfflineShortcutTemplate
-                        ? BTScreenTheme.brandSapphire.opacity(0.09)
-                        : Color.primary.opacity(0.035)
-                )
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .strokeBorder(
-                    forceOfflineShortcutTemplate
-                        ? BTScreenTheme.brandSapphire.opacity(0.32)
-                        : Color.primary.opacity(0.07),
-                    lineWidth: 0.75
-                )
-        }
-    }
-
-    // MARK: - Step 1: Write Shortcuts
-
-    private var stepOneShortcutProvisioningSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var stepOneQRAndAirDropSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             stepHeaderRow(
-                stepNumber: "步骤 1",
-                title: "写入两条快捷指令",
-                hint: forceOfflineShortcutTemplate ? "导入时点击下方蓝牙自动填入地址" : "AirDrop 直推或手机扫码安装"
+                stepNumber: "第 1 步",
+                title: "在手机上添加两条快捷指令",
+                hint: "推荐直接用手机相机扫码，免手打地址"
             )
 
-            HStack(spacing: 8) {
-                Button {
-                    onPushShortcutAirDrop(true)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "airplayaudio")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("AirDrop 推送「收文件」")
-                    }
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 14) {
+                if let qrImage = Self.makeQRCodeImage(from: state.setupPageURL) {
+                    Image(nsImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 84, height: 84)
+                        .padding(6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.white)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
 
-                Button {
-                    onPushShortcutAirDrop(false)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "airplayaudio")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("AirDrop 推送「跨机粘贴」")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
-            }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("用手机「相机」扫码打开配置页，按页面按钮即可一键下载或复制地址（不会受输入法或搜索引擎干扰）。也可直接用 AirDrop 发送：")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 8) {
-                Button {
-                    onOpenSetupOnPhoneViaBLE()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "safari")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("蓝牙自动在手机打开安装页")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                    HStack(spacing: 8) {
+                        Button {
+                            onPushShortcutAirDrop(true)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "airplayaudio")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("AirDrop 发「收文件」")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
 
-                Button {
-                    onTypeEndpointViaBLE(true)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("蓝牙自动敲入文件地址")
+                        Button {
+                            onPushShortcutAirDrop(false)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "airplayaudio")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("AirDrop 发「跨机粘贴」")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
                     }
                 }
-                .buttonStyle(
-                    TactilePillButtonStyle(
-                        variant: forceOfflineShortcutTemplate ? .capture : .secondary,
-                        compact: true
-                    )
-                )
-
-                Button {
-                    onTypeEndpointViaBLE(false)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("敲入粘贴地址")
-                    }
-                }
-                .buttonStyle(
-                    TactilePillButtonStyle(
-                        variant: forceOfflineShortcutTemplate ? .capture : .secondary,
-                        compact: true
-                    )
-                )
             }
         }
         .padding(12)
@@ -450,15 +377,23 @@ public struct FileTransferView: View {
         }
     }
 
-    // MARK: - Step 2: AssistiveTouch Side-Button Pairing
-
     private var stepTwoSideButtonPairingSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             stepHeaderRow(
-                stepNumber: "步骤 2",
-                title: "辅助触控侧键对码",
-                hint: "设置 › 辅助功能 › 触控 › 辅助触控 › 设备 › 自定义更多按钮"
+                stepNumber: "第 2 步",
+                title: "绑定辅助触控鼠标按钮",
+                hint: "点下方按钮后，2 秒内自动向手机发送对码信号"
             )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("• iOS 26 / 27：设置 › 无障碍 › 触控 › 辅助触控 › 设备 › 点本机名称（或「自定义更多按钮…」）")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Text("• iOS 15 – 18：设置 › 辅助功能 › 触控 › 辅助触控 › 设备 › 点本机名称（或「自定义更多按钮…」）")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 2)
 
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
@@ -466,12 +401,12 @@ public struct FileTransferView: View {
             ) {
                 sideButtonPulseControl(
                     buttonNumber: 4,
-                    title: "2秒后发射「按钮 4」(绑收文件)"
+                    title: "对码「按钮 4」→ 绑收文件"
                 )
 
                 sideButtonPulseControl(
                     buttonNumber: 5,
-                    title: "2秒后发射「按钮 5」(绑跨机粘贴)"
+                    title: "对码「按钮 5」→ 绑跨机粘贴"
                 )
             }
         }
@@ -490,118 +425,117 @@ public struct FileTransferView: View {
         let isCounting = countdownButtonNumber == buttonNumber
         let justFired = recentlyFiredButtonNumber == buttonNumber
 
-        return HStack(spacing: 5) {
-            Button {
-                startTwoSecondPulseCountdown(buttonNumber: buttonNumber)
-            } label: {
-                HStack(spacing: 5) {
-                    if isCounting {
-                        Text("\(countdownSecondsLeft)s...")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .frame(height: 18)
-                            .background(Capsule().fill(Color.white.opacity(0.24)))
-                    } else if justFired {
-                        Text("已发射!")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .frame(height: 18)
-                            .background(Capsule().fill(Color.white.opacity(0.24)))
-                    } else {
-                        Image(systemName: "computermouse.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-
-                    Text(title)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.88)
+        return Button {
+            startTwoSecondPulseCountdown(buttonNumber: buttonNumber)
+        } label: {
+            HStack(spacing: 5) {
+                if isCounting {
+                    Text("\(countdownSecondsLeft) 秒…")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(Capsule().fill(Color.white.opacity(0.24)))
+                } else if justFired {
+                    Text("已发送")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(Capsule().fill(Color.white.opacity(0.24)))
+                } else {
+                    Image(systemName: "computermouse.fill")
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(
-                TactilePillButtonStyle(
-                    variant: justFired ? .capture : (isCounting ? .primary : .secondary),
-                    compact: true
-                )
-            )
 
-            Button {
-                fireSideButtonImmediately(buttonNumber: buttonNumber)
-            } label: {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 11, weight: .bold))
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.88)
             }
-            .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
-            .help("无倒计时立即发射按钮 \(buttonNumber) 脉冲")
+            .frame(maxWidth: .infinity)
         }
+        .buttonStyle(
+            TactilePillButtonStyle(
+                variant: justFired ? .capture : (isCounting ? .primary : .secondary),
+                compact: true
+            )
+        )
     }
 
-    // MARK: - Step 3: Collapsible Endpoint & Pair Key Footer
+    // MARK: - Card 3: Collapsed Advanced Settings
 
-    private var endpointAndKeyCollapsibleFooter: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        isEndpointFooterExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        stepBadge("步骤 3")
-                        Text("局域网接口地址与配对密钥")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Image(systemName: isEndpointFooterExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
+    private var advancedTransferCard: some View {
+        DisclosureGroup(isExpanded: $isAdvancedExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Divider()
+                    .padding(.top, 4)
+
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                    spacing: 8
+                ) {
+                    transferToggleRow("控制手机时启用 ⌘⇧V 粘贴", isOn: $enableCrossDevicePaste)
+                    transferToggleRow("固定使用免 Apple ID 模板", isOn: $forceOfflineShortcutTemplate)
                 }
-                .buttonStyle(.plain)
 
-                Spacer(minLength: 8)
-
-                Button {
-                    onRegeneratePairKey()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "key.horizontal.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("重置密钥")
-                    }
-                }
-                .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
-                .help("重新生成随机配对密钥（旧快捷指令需同步更新地址）")
-            }
-
-            if isEndpointFooterExpanded {
                 VStack(alignment: .leading, spacing: 6) {
-                    endpointCopyRow(label: "安装页", value: state.setupPageURL, tag: "setup")
+                    HStack {
+                        Text("蓝牙自动输入（使用前请先将手机切为英文输入法）")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("在手机 Safari 打开配置页") {
+                            onOpenSetupOnPhoneViaBLE()
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+
+                        Button("自动输入收文件地址") {
+                            onTypeEndpointViaBLE(true)
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+
+                        Button("自动输入粘贴地址") {
+                            onTypeEndpointViaBLE(false)
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("连接地址与密钥")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重置连接密钥") {
+                            onRegeneratePairKey()
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                    }
+
+                    endpointCopyRow(label: "配置页", value: state.setupPageURL, tag: "setup")
                     endpointCopyRow(label: "收文件", value: state.fileEndpointURL, tag: "file")
                     endpointCopyRow(label: "跨机粘贴", value: state.clipEndpointURL, tag: "clip")
 
-                    Text("注：若本机点击「打开」正常而手机浏览器打不开，通常因企业 Wi‑Fi 开启了 AP 客户端隔离（禁止内网互访），开启手机「个人热点」让 Mac 连接即可直通；若开了全局代理请将内网 IP 设为直连。")
-                        .font(.system(size: 10.5))
+                    Text("提示：如果公司 Wi‑Fi 禁止设备互访导致网页打不开，开启手机「个人热点」让电脑连接即可正常传输。")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
                 }
-                .padding(.top, 2)
             }
+            .padding(.top, 4)
+        } label: {
+            SectionHeaderView(
+                title: "高级设置",
+                subtitle: "连接地址、蓝牙自动输入与免账号模板选项",
+                icon: "gearshape.2"
+            )
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .fill(Color.primary.opacity(0.022))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-        }
+        .glassCard()
     }
 
     private func endpointCopyRow(label: String, value: String, tag: String) -> some View {
-        let displayValue = value.isEmpty ? "等待局域网服务就绪..." : value
+        let displayValue = value.isEmpty ? "等待服务启动…" : value
         let isCopied = copiedEndpointTag == tag
 
         return HStack(spacing: 8) {
@@ -617,14 +551,6 @@ public struct FileTransferView: View {
                 .truncationMode(.middle)
 
             Spacer(minLength: 6)
-
-            Button("打开") {
-                if let url = URL(string: value) {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-            .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
-            .disabled(value.isEmpty)
 
             Button(isCopied ? "已复制" : "复制") {
                 guard !value.isEmpty else { return }
@@ -653,7 +579,22 @@ public struct FileTransferView: View {
         }
     }
 
-    // MARK: - Reusable Subviews
+    // MARK: - Reusable Subviews & QR Generator
+
+    private static func makeQRCodeImage(from string: String) -> NSImage? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else { return nil }
+
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let rep = NSCIImageRep(ciImage: scaled)
+        let nsImage = NSImage(size: rep.size)
+        nsImage.addRepresentation(rep)
+        return nsImage
+    }
 
     private func stepHeaderRow(stepNumber: String, title: String, hint: String) -> some View {
         HStack(spacing: 7) {
@@ -687,7 +628,7 @@ public struct FileTransferView: View {
     private func transferToggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 6)
@@ -697,14 +638,10 @@ public struct FileTransferView: View {
                 .controlSize(.small)
         }
         .padding(.horizontal, 12)
-        .frame(height: BTScreenTheme.rowHeight)
+        .frame(height: 36)
         .background {
             RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.035))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
         }
     }
 
@@ -730,23 +667,6 @@ public struct FileTransferView: View {
             recentlyFiredButtonNumber = buttonNumber
             onPulseMouseSideButton(buttonNumber)
 
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            if recentlyFiredButtonNumber == buttonNumber {
-                recentlyFiredButtonNumber = nil
-            }
-        }
-    }
-
-    @MainActor
-    private func fireSideButtonImmediately(buttonNumber: Int) {
-        pulseCountdownTask?.cancel()
-        countdownButtonNumber = nil
-        countdownSecondsLeft = 0
-        recentlyFiredButtonNumber = buttonNumber
-        onPulseMouseSideButton(buttonNumber)
-
-        pulseCountdownTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
             if recentlyFiredButtonNumber == buttonNumber {

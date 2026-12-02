@@ -97,7 +97,13 @@ public struct DiagnosticEntry: Identifiable, Equatable {
 /// exclusively on a single `.userInteractive` serial queue so `CGEventTap` never blocks and
 /// `@MainActor` isolation stays 100% clean.
 private final class HIDPipelineWorker: @unchecked Sendable {
-    private static let minKeyboardFrameSpacingSeconds: TimeInterval = 0.018
+    private static let minKeyboardFrameSpacingSeconds: TimeInterval = 0.028
+    private static let minCommandChordHoldSeconds: TimeInterval = 0.045
+
+    enum KeystrokeLaunchMode: Sendable {
+        case directInput
+        case safariAddressBar
+    }
 
     private let queue = DispatchQueue(label: "com.btscreen.hid.pipeline", qos: .userInteractive)
     private let encoder: HIDReportEncoder
@@ -105,6 +111,7 @@ private final class HIDPipelineWorker: @unchecked Sendable {
     private let isDescriptorFreshProvider: @Sendable () -> Bool
 
     private var nextKeyboardSendUptime: TimeInterval = 0
+    private var lastQueuedKeyboardReport: KeyboardReport = .empty
     private var keyboardGeneration: UInt64 = 0
 
     private var pendingKeyboardPackets: Int = 0
@@ -169,12 +176,24 @@ private final class HIDPipelineWorker: @unchecked Sendable {
     private func sendKeyboardReportPacedLocked(_ report: KeyboardReport) {
         let now = ProcessInfo.processInfo.systemUptime
         let gen = keyboardGeneration
+
+        let prevHadCommandKey = !lastQueuedKeyboardReport.modifiers.intersection([.leftGUI, .rightGUI]).isEmpty
+            && !lastQueuedKeyboardReport.keycodes.isEmpty
+        let isReleasingCommandChord = prevHadCommandKey && report.keycodes.count < lastQueuedKeyboardReport.keycodes.count
+        let spacingAfterThisFrame = isReleasingCommandChord
+            ? Self.minKeyboardFrameSpacingSeconds
+            : (!report.modifiers.intersection([.leftGUI, .rightGUI]).isEmpty && !report.keycodes.isEmpty
+                ? Self.minCommandChordHoldSeconds
+                : Self.minKeyboardFrameSpacingSeconds)
+
+        lastQueuedKeyboardReport = report
+
         if now >= nextKeyboardSendUptime {
-            nextKeyboardSendUptime = now + Self.minKeyboardFrameSpacingSeconds
+            nextKeyboardSendUptime = now + spacingAfterThisFrame
             transport.sendKeyboardReport(report)
         } else {
             let delay = nextKeyboardSendUptime - now
-            nextKeyboardSendUptime += Self.minKeyboardFrameSpacingSeconds
+            nextKeyboardSendUptime += spacingAfterThisFrame
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.keyboardGeneration == gen else { return }
                 self.transport.sendKeyboardReport(report)
@@ -292,7 +311,7 @@ private final class HIDPipelineWorker: @unchecked Sendable {
 
     func sendASCIIKeystrokes(
         _ strokes: [(macKeyCode: UInt16, modifiers: HIDModifiers)],
-        openSpotlightFirst: Bool = false,
+        launchMode: KeystrokeLaunchMode = .directInput,
         pressReturnAtEnd: Bool = true
     ) {
         queue.async { [weak self] in
@@ -300,68 +319,87 @@ private final class HIDPipelineWorker: @unchecked Sendable {
             let gen = self.keyboardGeneration
             var offsetMs = 0
 
-            if openSpotlightFirst {
-                let cmdOnly = KeyboardReport(modifiers: .leftGUI, keycodes: [])
-                let cmdSpace = KeyboardReport(modifiers: .leftGUI, keycodes: [0x2C])
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+            func scheduleReport(_ report: KeyboardReport, at ms: Int) {
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
                     guard let self, self.keyboardGeneration == gen else { return }
-                    self.transport.sendKeyboardReport(cmdOnly)
+                    self.transport.sendKeyboardReport(report)
                 }
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
-                    guard let self, self.keyboardGeneration == gen else { return }
-                    self.transport.sendKeyboardReport(cmdSpace)
-                }
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(90)) { [weak self] in
-                    guard let self, self.keyboardGeneration == gen else { return }
-                    self.transport.sendKeyboardReport(.empty)
-                }
-                offsetMs = 380
             }
 
-            for stroke in strokes {
-                guard let usage = KeyCodeMap.hidUsage(forMacKeyCode: stroke.macKeyCode) else { continue }
-                let downAt = offsetMs
-                if !stroke.modifiers.isEmpty {
-                    let modOnly = KeyboardReport(modifiers: stroke.modifiers, keycodes: [])
-                    let modKey = KeyboardReport(modifiers: stroke.modifiers, keycodes: [usage])
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(downAt)) { [weak self] in
-                        guard let self, self.keyboardGeneration == gen else { return }
-                        self.transport.sendKeyboardReport(modOnly)
+            func appendStrokes(_ sequence: [(macKeyCode: UInt16, modifiers: HIDModifiers)]) {
+                var previousUsage: UInt8? = nil
+                for stroke in sequence {
+                    guard let usage = KeyCodeMap.hidUsage(forMacKeyCode: stroke.macKeyCode) else { continue }
+                    if previousUsage == usage {
+                        // Extra separation for consecutive identical keys (e.g. "tt", "//", "22") over BLE
+                        offsetMs += 45
                     }
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(downAt + 16)) { [weak self] in
-                        guard let self, self.keyboardGeneration == gen else { return }
-                        self.transport.sendKeyboardReport(modKey)
+                    previousUsage = usage
+
+                    let downAt = offsetMs
+                    if !stroke.modifiers.isEmpty {
+                        // 4-phase framing: Shift down -> Shift+Key down -> Key up (Shift still held!) -> Shift up.
+                        // Releasing the key BEFORE Shift prevents iOS Chinese Pinyin IME from interpreting
+                        // the sequence as a Shift-toggle that drops ':' and turns "http://ip" into "http ip".
+                        let modOnly = KeyboardReport(modifiers: stroke.modifiers, keycodes: [])
+                        let modKey = KeyboardReport(modifiers: stroke.modifiers, keycodes: [usage])
+                        scheduleReport(modOnly, at: downAt)
+                        scheduleReport(modKey, at: downAt + 28)
+                        scheduleReport(modOnly, at: downAt + 64)
+                        scheduleReport(.empty, at: downAt + 90)
+                        offsetMs += 118
+                    } else {
+                        let keyDown = KeyboardReport(modifiers: [], keycodes: [usage])
+                        scheduleReport(keyDown, at: downAt)
+                        scheduleReport(.empty, at: downAt + 34)
+                        offsetMs += 68
                     }
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(downAt + 36)) { [weak self] in
-                        guard let self, self.keyboardGeneration == gen else { return }
-                        self.transport.sendKeyboardReport(.empty)
-                    }
-                    offsetMs += 54
-                } else {
-                    let keyDown = KeyboardReport(modifiers: [], keycodes: [usage])
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(downAt)) { [weak self] in
-                        guard let self, self.keyboardGeneration == gen else { return }
-                        self.transport.sendKeyboardReport(keyDown)
-                    }
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(downAt + 20)) { [weak self] in
-                        guard let self, self.keyboardGeneration == gen else { return }
-                        self.transport.sendKeyboardReport(.empty)
-                    }
-                    offsetMs += 38
                 }
             }
+
+            scheduleReport(.empty, at: 0)
+            offsetMs = 24
+
+            if launchMode == .safariAddressBar {
+                // 1. Open Spotlight (⌘+Space)
+                let cmdOnly = KeyboardReport(modifiers: .leftGUI, keycodes: [])
+                let cmdSpace = KeyboardReport(modifiers: .leftGUI, keycodes: [0x2C])
+                scheduleReport(cmdOnly, at: offsetMs)
+                scheduleReport(cmdSpace, at: offsetMs + 28)
+                scheduleReport(cmdOnly, at: offsetMs + 75)
+                scheduleReport(.empty, at: offsetMs + 100)
+                offsetMs += 420
+
+                // 2. Launch Safari instead of typing a local IP URL directly into Spotlight
+                // (Spotlight treats local IP:port strings as web search queries and opens google.cn/xxx).
+                let safariStrokes = ShortcutProvisioner.hidKeystrokesForASCII("safari")
+                appendStrokes(safariStrokes)
+
+                let enterDown = KeyboardReport(modifiers: [], keycodes: [0x28])
+                scheduleReport(enterDown, at: offsetMs + 30)
+                scheduleReport(.empty, at: offsetMs + 66)
+                offsetMs += 880
+
+                // 3. Focus Safari's URL bar (⌘+L), which enforces ASCII URL keyboard layout on iOS
+                let cmdL = KeyboardReport(modifiers: .leftGUI, keycodes: [0x0F]) // 0x0F = HID 'l'
+                scheduleReport(cmdOnly, at: offsetMs)
+                scheduleReport(cmdL, at: offsetMs + 28)
+                scheduleReport(cmdOnly, at: offsetMs + 75)
+                scheduleReport(.empty, at: offsetMs + 100)
+                offsetMs += 340
+            }
+
+            appendStrokes(strokes)
 
             if pressReturnAtEnd {
                 let enterDown = KeyboardReport(modifiers: [], keycodes: [0x28])
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(offsetMs + 30)) { [weak self] in
-                    guard let self, self.keyboardGeneration == gen else { return }
-                    self.transport.sendKeyboardReport(enterDown)
-                }
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(offsetMs + 60)) { [weak self] in
-                    guard let self, self.keyboardGeneration == gen else { return }
-                    self.transport.sendKeyboardReport(.empty)
-                }
+                scheduleReport(enterDown, at: offsetMs + 36)
+                scheduleReport(.empty, at: offsetMs + 74)
+                offsetMs += 110
             }
+
+            let totalSeconds = Double(offsetMs) / 1000.0
+            self.nextKeyboardSendUptime = max(self.nextKeyboardSendUptime, ProcessInfo.processInfo.systemUptime) + totalSeconds
         }
     }
 
@@ -411,6 +449,7 @@ private final class HIDPipelineWorker: @unchecked Sendable {
             guard let self else { return }
             self.keyboardGeneration &+= 1
             self.nextKeyboardSendUptime = 0
+            self.lastQueuedKeyboardReport = .empty
             let (kb, ptr, consumer) = self.encoder.releaseAll()
             self.transport.sendKeyboardReport(kb)
             self.transport.sendPointerReport(ptr)
@@ -424,6 +463,7 @@ private final class HIDPipelineWorker: @unchecked Sendable {
             guard let self else { return }
             self.keyboardGeneration &+= 1
             self.nextKeyboardSendUptime = 0
+            self.lastQueuedKeyboardReport = .empty
             self.encoder.suppressCurrentModifiersUntilReleased()
         }
     }
@@ -432,6 +472,7 @@ private final class HIDPipelineWorker: @unchecked Sendable {
         queue.sync {
             keyboardGeneration &+= 1
             nextKeyboardSendUptime = 0
+            lastQueuedKeyboardReport = .empty
             let (kb, ptr, consumer) = self.encoder.releaseAll()
             self.transport.sendKeyboardReport(kb)
             self.transport.sendPointerReport(ptr)
@@ -839,9 +880,9 @@ public final class AppViewModel: ObservableObject {
         do {
             try activeTransport.startAdvertising()
             lastStatusMessage = isSimulatedMode
-                ? "模拟模式：正在广播虚拟蓝牙键鼠，即将自动连接演示 iPhone"
-                : "已开启 BLE 键鼠广播，请在 iPhone「设置 → 蓝牙」中点击「\(hostBluetoothName)」配对"
-            appendLog(.bluetooth, "开始广播 BLE HID 服务（名称：\(hostBluetoothName)）")
+                ? "模拟模式：正在广播虚拟蓝牙键鼠，即将自动连接演示设备"
+                : "已开启蓝牙广播，请在手机「设置 › 蓝牙」中点击「\(hostBluetoothName)」连接"
+            appendLog(.bluetooth, "已开启蓝牙广播（名称：\(hostBluetoothName)）")
         } catch {
             let msg = "无法开启蓝牙广播：\(error.localizedDescription)"
             lastStatusMessage = msg
@@ -871,7 +912,7 @@ public final class AppViewModel: ObservableObject {
     public func refreshBluetoothGattCache() {
         guard !isSimulatedMode else { return }
         bleTransport.triggerGattCacheRefresh()
-        lastStatusMessage = "已通知 iPhone 刷新 BLE HID 服务表（如仍未出现虚拟鼠标圆点，请在 iPhone 蓝牙中「忽略此设备」后重配）"
+        lastStatusMessage = "已刷新蓝牙连接状态（如手机仍未显示虚拟鼠标，请在手机蓝牙中「忽略此设备」后重连）"
     }
 
     public func refreshPairedDevices() {
@@ -1203,7 +1244,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func navigateToSoftwareUpdateAndCheck() {
-        requestedSidebarSection = .softwareUpdate
+        requestedSidebarSection = .settings
         if !updateStatus.isBusy {
             checkForUpdates(userInitiated: true)
         }
@@ -1680,13 +1721,13 @@ public final class AppViewModel: ObservableObject {
         guard connectionState.isConnected else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(setupURL, forType: .string)
-            lastStatusMessage = "尚未连接蓝牙，已将安装页地址复制到剪贴板：\(setupURL)"
+            lastStatusMessage = "尚未连接手机，已将安装页地址复制到剪贴板：\(setupURL)"
             return
         }
         let strokes = ShortcutProvisioner.hidKeystrokesForASCII(setupURL)
-        pipeline.sendASCIIKeystrokes(strokes, openSpotlightFirst: true, pressReturnAtEnd: true)
-        lastStatusMessage = "已通过蓝牙在 \(activePrimaryAlias) 自动打开安装引导页"
-        appendLog(.capture, "蓝牙自动打开快捷指令安装引导页")
+        pipeline.sendASCIIKeystrokes(strokes, launchMode: .safariAddressBar, pressReturnAtEnd: true)
+        lastStatusMessage = "正在手机 Safari 地址栏打开安装页（建议手机切至英文输入法，或直接扫码打开）"
+        appendLog(.capture, "通过 Safari 地址栏打开快捷指令安装页")
     }
 
     public func typeTransferEndpointViaBLE(isFileDrop: Bool) {
@@ -1696,13 +1737,13 @@ public final class AppViewModel: ObservableObject {
         guard connectionState.isConnected else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(endpointURL, forType: .string)
-            lastStatusMessage = "尚未连接蓝牙，已将专属地址复制到剪贴板"
+            lastStatusMessage = "尚未连接手机，已将地址复制到剪贴板"
             return
         }
         let strokes = ShortcutProvisioner.hidKeystrokesForASCII(endpointURL)
-        pipeline.sendASCIIKeystrokes(strokes, openSpotlightFirst: false, pressReturnAtEnd: true)
-        lastStatusMessage = "正在通过蓝牙向手机输入框自动键入「\(kind.shortcutDisplayName)」专属地址..."
-        appendLog(.capture, "蓝牙自动键入快捷指令连接地址（\(kind.shortcutDisplayName)）")
+        pipeline.sendASCIIKeystrokes(strokes, launchMode: .directInput, pressReturnAtEnd: true)
+        lastStatusMessage = "正在向手机输入「\(kind.shortcutDisplayName)」地址（请确保手机当前为英文输入法）"
+        appendLog(.capture, "自动输入快捷指令地址（\(kind.shortcutDisplayName)）")
     }
 
     public func pulseMouseSideButton(_ buttonNumber: Int) {

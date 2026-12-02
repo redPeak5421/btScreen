@@ -4,32 +4,26 @@ import BTScreenCore
 public enum SidebarSection: String, CaseIterable, Identifiable {
     case connection
     case fileTransfer
-    case trackpadHotkey
     case iosGuide
-    case permissionsPrivacy
-    case softwareUpdate
+    case settings
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .connection: return "连接与多屏"
-        case .fileTransfer: return "无感互传"
-        case .trackpadHotkey: return "触控与热键"
-        case .iosGuide: return "iOS 设置"
-        case .permissionsPrivacy: return "权限与日志"
-        case .softwareUpdate: return "版本与更新"
+        case .connection: return "设备连接"
+        case .fileTransfer: return "文件互传"
+        case .iosGuide: return "手机指南"
+        case .settings: return "设置"
         }
     }
 
     public var icon: String {
         switch self {
-        case .connection: return "display.2"
-        case .fileTransfer: return "arrow.up.doc.on.clipboard"
-        case .trackpadHotkey: return "hand.draw"
+        case .connection: return "iphone.radiowaves.left.and.right"
+        case .fileTransfer: return "paperplane"
         case .iosGuide: return "iphone"
-        case .permissionsPrivacy: return "lock.shield"
-        case .softwareUpdate: return "arrow.down.circle"
+        case .settings: return "gearshape"
         }
     }
 }
@@ -88,7 +82,7 @@ public struct MainDashboardView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("btScreen")
                         .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                    Text("蓝牙键鼠 · \(viewModel.currentAppVersionDisplay)")
+                    Text(viewModel.currentAppVersionDisplay)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -148,7 +142,7 @@ public struct MainDashboardView: View {
                     HStack(spacing: 5) {
                         Image(systemName: viewModel.isCapturing ? "stop.fill" : "play.fill")
                             .font(.system(size: 9.5, weight: .bold))
-                        Text(viewModel.isCapturing ? "返回 Mac" : "接管")
+                        Text(viewModel.isCapturing ? "返回电脑" : "开始控制")
                             .font(.system(size: 11.5, weight: .semibold))
                         Spacer(minLength: 0)
                         Text(viewModel.settings.toggleHotkey.displayString)
@@ -189,7 +183,7 @@ public struct MainDashboardView: View {
         case .connection:
             ConnectionView(
                 viewModel: viewModel,
-                onOpenPermissions: { selectedSection = .permissionsPrivacy },
+                onOpenPermissions: { selectedSection = .settings },
                 onOpenGuide: { selectedSection = .iosGuide },
                 onOpenTransfer: { selectedSection = .fileTransfer }
             )
@@ -207,17 +201,13 @@ public struct MainDashboardView: View {
                 onPulseMouseSideButton: { btn in viewModel.pulseMouseSideButton(btn) },
                 onRegeneratePairKey: { viewModel.regenerateTransferPairKey() }
             )
-        case .trackpadHotkey:
-            TrackpadHotkeyView(viewModel: viewModel)
         case .iosGuide:
             IOSGuideView(
                 viewModel: viewModel,
                 onJumpToConnection: { selectedSection = .connection }
             )
-        case .permissionsPrivacy:
-            PermissionsPrivacyView(viewModel: viewModel)
-        case .softwareUpdate:
-            SoftwareUpdateView(viewModel: viewModel)
+        case .settings:
+            SettingsView(viewModel: viewModel)
         }
     }
 
@@ -229,11 +219,11 @@ public struct MainDashboardView: View {
             if viewModel.isCapturing { return BTScreenTheme.captureEmerald }
             if viewModel.connectionState.isConnected { return BTScreenTheme.brandSapphire }
             return nil
-        case .permissionsPrivacy:
-            return viewModel.permissions.accessibility == .granted ? nil : BTScreenTheme.warningAmber
-        case .softwareUpdate:
-            return viewModel.hasAvailableUpdateBadge ? BTScreenTheme.captureEmerald : nil
-        case .fileTransfer, .trackpadHotkey, .iosGuide:
+        case .settings:
+            if viewModel.hasAvailableUpdateBadge { return BTScreenTheme.captureEmerald }
+            if viewModel.permissions.accessibility != .granted { return BTScreenTheme.warningAmber }
+            return nil
+        case .fileTransfer, .iosGuide:
             return nil
         }
     }

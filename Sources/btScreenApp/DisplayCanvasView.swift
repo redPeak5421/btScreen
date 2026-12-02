@@ -138,13 +138,13 @@ public struct DisplayCanvasView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeaderView(
-                title: "多屏排列画板",
-                subtitle: "拖拽手机吸附屏幕四边 · 鼠标滑过边缘自动接管",
+                title: "屏幕位置排列",
+                subtitle: "拖拽手机图标摆放在电脑屏幕四边，鼠标滑过该边缘即可进入手机",
                 icon: "display.2"
             ) {
                 if isCapturingAnyDevice {
                     StatusBadgePill(
-                        text: "跨屏接管中",
+                        text: "控制中",
                         color: BTScreenTheme.captureEmerald,
                         isPulsing: true
                     )
@@ -154,13 +154,7 @@ public struct DisplayCanvasView: View {
             blueprintCanvas
                 .frame(height: Self.canvasHeight)
 
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 10
-            ) {
-                canvasToggleRow("滑过屏幕边缘自动切换", isOn: $enableEdgeTransition)
-                canvasToggleRow("⌘+Tab 显示独立手机应用", isOn: $enableCmdTabDeviceApps)
-            }
+            canvasToggleRow("鼠标滑到屏幕边缘自动切换手机", isOn: $enableEdgeTransition)
         }
         .glassCard()
     }

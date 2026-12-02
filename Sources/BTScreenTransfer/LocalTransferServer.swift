@@ -1650,9 +1650,9 @@ public final class LocalTransferServer: @unchecked Sendable {
         let bannerHTML = showManualBanner
             ? """
             <div class="card" style="border-color: var(--accent);">
-                <span class="step">免 Apple ID / 免 iCloud 模式</span>
-                <h2>当前 Mac 未登录 iCloud 签名，请使用下方「2 步快速创建」</h2>
-                <p style="margin-bottom:0;">iOS 要求签名包须经 Apple ID 签名；在不登录 Apple ID 的电脑上，只需先点下方「复制地址」，再点「打开快捷指令新建」添加 2 个动作即可永久无感使用。</p>
+                <span class="step">免 Apple ID 快速配置</span>
+                <h2>请使用下方「复制地址 + 新建快捷指令」完成配置</h2>
+                <p style="margin-bottom:0;">点击下方按钮直接复制地址，无需手动输入，避免输入法影响。</p>
             </div>
             """
             : ""
@@ -1663,7 +1663,7 @@ public final class LocalTransferServer: @unchecked Sendable {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-        <title>btScreen 跨设备传文件与粘贴配对向导</title>
+        <title>btScreen 手机传文件与粘贴设置</title>
         <style>
         :root {
             color-scheme: light dark;
@@ -1757,44 +1757,46 @@ public final class LocalTransferServer: @unchecked Sendable {
         </head>
         <body>
         <div class="wrap">
-            <h1>btScreen 无感传文件 &amp; 跨机粘贴</h1>
-            <p class="lead">同时支持已登录 Apple ID 一键导入 &amp; 未登录 Apple ID 免账号配置，局域网直连阅后即焚。</p>
+            <h1>btScreen 传文件与跨机粘贴</h1>
+            <p class="lead">首次配置两条快捷指令后，即可在电脑上直接拖入文件或按 ⌘⇧V 粘贴到手机。</p>
             \(bannerHTML)
 
             <div class="card">
-                <span class="step">方式 A · 已登录 Apple ID 一键导入</span>
-                <h2>直接下载并添加两条快捷指令</h2>
-                <p>若本机已登录 Apple ID（或内置预签名模板），点击即可直接导入 iPhone：</p>
+                <span class="step">步骤 1 · 一键导入快捷指令</span>
+                <h2>下载并添加两条快捷指令</h2>
+                <p>若添加时弹出地址输入框，请先在下方点「复制地址」再粘贴进去：</p>
                 <div class="btn-row">
-                    <a class="btn" href="\(escapedFileHref)">下载「btScreen收文件」快捷指令</a>
-                    <a class="btn" href="\(escapedClipHref)">下载「btScreen跨机粘贴」快捷指令</a>
+                    <a class="btn" href="\(escapedFileHref)">下载「btScreen收文件」</a>
+                    <a class="btn" href="\(escapedClipHref)">下载「btScreen跨机粘贴」</a>
                 </div>
             </div>
 
             <div class="card" id="manual-guide">
-                <span class="step">方式 B · 未登录 Apple ID（仅 2 个动作 · 20 秒配好）</span>
-                <h2>复制专属连接地址 + 打开快捷指令新建</h2>
-                <p>1. 收文件地址（新建快捷指令命名为 <strong>btScreen收文件</strong>：动作①「获取 URL 内容」粘贴此地址 → 动作②「存储文件」关闭询问位置）：</p>
+                <span class="step">备用方式 · 免 Apple ID 复制地址或手动新建</span>
+                <h2>一键复制连接地址（无需手打）</h2>
+                <p>1. <strong>btScreen收文件</strong>（新建快捷指令：动作①「获取 URL 内容」粘贴此地址 → 动作②「存储文件」关闭询问存储位置）：</p>
                 <div class="url-box" id="file-url">\(escapedFileURL)</div>
-                <button class="btn secondary" type="button" onclick="copyText('file-url', 'toast-file')">复制「btScreen收文件」专属地址</button>
+                <button class="btn secondary" type="button" onclick="copyText('file-url', 'toast-file')">复制「btScreen收文件」地址</button>
                 <div class="toast" id="toast-file"></div>
 
-                <p style="margin-top:10px;">2. 跨机粘贴地址（新建快捷指令命名为 <strong>btScreen跨机粘贴</strong>：动作①「获取 URL 内容」粘贴此地址 → 动作②「拷贝至剪贴板」开启仅本地）：</p>
+                <p style="margin-top:10px;">2. <strong>btScreen跨机粘贴</strong>（新建快捷指令：动作①「获取 URL 内容」粘贴此地址 → 动作②「拷贝至剪贴板」开启仅本地）：</p>
                 <div class="url-box" id="clip-url">\(escapedClipURL)</div>
-                <button class="btn secondary" type="button" onclick="copyText('clip-url', 'toast-clip')">复制「btScreen跨机粘贴」专属地址</button>
+                <button class="btn secondary" type="button" onclick="copyText('clip-url', 'toast-clip')">复制「btScreen跨机粘贴」地址</button>
                 <div class="toast" id="toast-clip"></div>
 
                 <div class="btn-row" style="margin-top:10px;">
-                    <a class="btn" href="shortcuts://create-shortcut">打开 iPhone「快捷指令」新建</a>
+                    <a class="btn" href="shortcuts://create-shortcut">打开「快捷指令」新建</a>
                 </div>
             </div>
 
             <div class="card">
-                <span class="step">第 3 步 · 绑定辅助触控按键</span>
-                <h2>实现拖入即达 &amp; ⌘V 无感粘贴</h2>
-                <p>前往 iPhone「设置 → 辅助功能 → 触控 → 辅助触控 → 自定操作 / 设备按钮」：<br>
-                • 将 <strong>按钮 4</strong> 绑定为「<strong>btScreen收文件</strong>」<br>
-                • 将 <strong>按钮 5</strong> 绑定为「<strong>btScreen跨机粘贴</strong>」</p>
+                <span class="step">步骤 2 · 绑定鼠标侧键</span>
+                <h2>设置一次，后续自动触发</h2>
+                <p><strong>iOS 26 / 27：</strong>设置 › 无障碍 › 触控 › 辅助触控 › 设备<br>
+                <strong>iOS 15 – 18：</strong>设置 › 辅助功能 › 触控 › 辅助触控 › 设备<br>
+                点进当前连接的电脑（或「自定义更多按钮…」）：<br>
+                • <strong>按钮 4</strong> 选「<strong>btScreen收文件</strong>」<br>
+                • <strong>按钮 5</strong> 选「<strong>btScreen跨机粘贴</strong>」</p>
             </div>
         </div>
         <script>

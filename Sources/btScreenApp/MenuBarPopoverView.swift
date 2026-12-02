@@ -221,7 +221,7 @@ public struct MenuBarPopoverView: View {
                 Button {
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     openWindow(id: "dashboard")
-                    viewModel.requestedSidebarSection = .softwareUpdate
+                    viewModel.requestedSidebarSection = .settings
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.circle.fill")

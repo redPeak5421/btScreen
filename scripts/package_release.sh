@@ -8,8 +8,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$BUILD_DIR/dist"
 APP_NAME="btScreen"
-APP_VERSION="${APP_VERSION:-1.3.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-4}"
+APP_VERSION="${APP_VERSION:-1.3.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-5}"
 BUNDLE_ID="com.btscreen.app"
 
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
@@ -72,14 +72,16 @@ cat > "$DMG_STAGE/首次安装与权限说明.txt" <<EOF
 2. 辅助功能权限：前往「系统设置 → 隐私与安全性 → 辅助功能」，开启「btScreen」开关
    （若覆盖更新旧版本，请将辅助功能中的 btScreen 开关「先关再开」刷新一次）。
 
-【三、连接手机与核心能力】
-• 系统支持：Mac 需 macOS 14.0+（Apple Silicon / Intel 通用）；
-            手机需 iOS 15.0+ / iPadOS 15.0+（纯键鼠最低支持 iOS 13.4+）。
-• 零手机客户端：无需登录相同 Apple ID，iPhone 在「设置 → 蓝牙」直接连接 Mac 即可。
-• 多屏边缘穿梭：在「连接与多屏」画板中摆好手机方位，鼠标推向屏幕边缘自动滑入手机，回滑自动返回 Mac。
-• ⌘+Tab 独立应用：每台在线手机自动在 Mac 的 ⌘+Tab 中显示为独立应用图标，一键秒切。
-• 无感传文件 & 跨机粘贴：在左侧「无感互传」页按向导绑定一次快捷指令后，拖入文件或按 ⌘+⇧+V 即刻送达手机。
-• 应用内升级：在「版本与更新」页（或按 ⌘+U）可直连 GitHub Releases 检查更新并自动完成 SHA-256 校验与替换升级。
+【三、手机端必改设置（仅首次）】
+• 蓝牙连接：手机打开「设置 › 蓝牙」，点击本机电脑名称完成配对。
+• 开启鼠标光标：
+  - iOS 26 / 27（新版）：设置 › 无障碍 › 触控 › 辅助触控 › 开启
+  - iOS 15 – 18：设置 › 辅助功能 › 触控 › 辅助触控 › 开启
+• 去掉蓝色选中框：
+  - iOS 26 / 27（新版）：设置 › 无障碍 › 键盘与打字 › 完全键盘控制 › 关闭
+  - iOS 15 – 18：设置 › 辅助功能 › 键盘 › 完全键盘控制 › 关闭
+• 传文件与跨机粘贴：在左侧「文件互传」页用手机相机扫码添加两条快捷指令并绑定鼠标侧键后，拖入文件或按 ⌘⇧V 即可传到手机。
+• 软件更新：在「设置」页（或按 ⌘U）可随时检查并一键更新最新版本。
 EOF
 
 sync

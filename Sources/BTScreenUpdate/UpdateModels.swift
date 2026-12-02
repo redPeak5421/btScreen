@@ -3,8 +3,8 @@ import Foundation
 // MARK: - Application Version & Repository Metadata
 
 public enum BTScreenBuildInfo {
-    public static let fallbackShortVersion = "1.3.0"
-    public static let fallbackBuildNumber = "4"
+    public static let fallbackShortVersion = "1.3.1"
+    public static let fallbackBuildNumber = "5"
     public static let defaultBundleIdentifier = "com.btscreen.app"
     public static let defaultGitHubRepository = "redPeak5421/btScreen"
     public static let infoPlistGitHubRepoKey = "BTScreenGitHubRepo"

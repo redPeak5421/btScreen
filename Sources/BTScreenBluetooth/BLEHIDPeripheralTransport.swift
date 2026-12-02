@@ -172,6 +172,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     private var pendingNotifications: [PendingNotification] = []
     private static let maxPendingNotifications = 256
+    private var delayedKeyboardDrainScheduled = false
 
     private var protocolMode: UInt8 = 0x01 // 0x01 = Report Protocol, 0x00 = Boot Protocol
     private var ledState: UInt8 = 0x00
@@ -563,6 +564,8 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private func drainPending() {
         guard let manager else { return }
         var blockedCentrals = Set<UUID>()
+        var sentKeyboardStateCentrals = Set<UUID>()
+        var deferredKeyboardStateExists = false
         var idx = 0
         while idx < pendingNotifications.count {
             let item = pendingNotifications[idx]
@@ -576,12 +579,32 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
                 pendingNotifications.remove(at: idx)
                 continue
             }
+            let isKeyboardOrConsumer = (item.reportID == .keyboard || item.reportID == .consumer || (item.isBootReport && item.data.count == 8))
+            if isKeyboardOrConsumer && sentKeyboardStateCentrals.contains(peerID) {
+                // Never burst two keyboard state transitions (e.g. ⌘+C down + C up) inside the same
+                // sub-millisecond drain pass; spacing by >=24ms guarantees iOS UIKeyCommand recognition.
+                deferredKeyboardStateExists = true
+                idx += 1
+                continue
+            }
             if manager.updateValue(item.data, for: item.characteristic, onSubscribedCentrals: [item.targetCentral]) {
                 pendingNotifications.remove(at: idx)
+                if isKeyboardOrConsumer {
+                    sentKeyboardStateCentrals.insert(peerID)
+                }
                 if let reportID = item.reportID { onPacketSent?(reportID) }
             } else {
                 blockedCentrals.insert(peerID)
                 idx += 1
+            }
+        }
+
+        if deferredKeyboardStateExists && !delayedKeyboardDrainScheduled {
+            delayedKeyboardDrainScheduled = true
+            queue.asyncAfter(deadline: .now() + .milliseconds(24)) { [weak self] in
+                guard let self else { return }
+                self.delayedKeyboardDrainScheduled = false
+                self.drainPending()
             }
         }
     }

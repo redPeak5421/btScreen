@@ -101,6 +101,12 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         override func cursorUpdate(with event: NSEvent) {
             Self.invisibleCursor.set()
         }
+
+        override func keyDown(with event: NSEvent) {}
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            true
+        }
     }
 
     /// Transparent borderless key window ensuring `btScreen` genuinely owns both WindowServer key focus
@@ -109,6 +115,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private final class CaptureKeyFocusWindow: NSWindow {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
+        override func keyDown(with event: NSEvent) {}
+        override func performKeyEquivalent(with event: NSEvent) -> Bool { true }
     }
 
     // MARK: - Constants
@@ -198,10 +206,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private var _tapExitSemaphore: DispatchSemaphore?
     private var _callbackBox: TapCallbackBox?
 
-    // Main-thread owned symbolic hotkey suppression, menu suppression, focus shield & local fallback
+    // Main-thread owned symbolic hotkey suppression, focus shield & local fallback
     private var _symbolicHotKeyToken: UnsafeMutableRawPointer?
     private var _localEventMonitor: Any?
-    private var _savedMainMenu: NSMenu?
     private var _captureFocusWindow: CaptureKeyFocusWindow?
     private weak var _previousFrontmostApp: NSRunningApplication?
     private var _localCommandKeyTokens: [UInt16: UInt64] = [:]
@@ -776,13 +783,6 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                 _previousFrontmostApp = nil
             }
 
-            // Temporarily clear AppKit's main menu while capturing so Carbon/AppKit never steals
-            // ⌘H (Hide btScreen), ⌘Q (Quit), ⌘W, ⌘M, or ⌘C/V/X/A/Z, and never plays NSBeep().
-            if _savedMainMenu == nil, let currentMenu = NSApplication.shared.mainMenu {
-                _savedMainMenu = currentMenu
-                NSApplication.shared.mainMenu = NSMenu()
-            }
-
             let shouldLockCursor = stateLock.withLock { _lockCursorWhileCapturing }
             let focusWindow = ensureCaptureFocusWindow(lockCursor: shouldLockCursor)
             NSApplication.shared.activate()
@@ -824,11 +824,6 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             if let token = _symbolicHotKeyToken {
                 PopSymbolicHotKeyMode(token)
                 _symbolicHotKeyToken = nil
-            }
-
-            if let savedMenu = _savedMainMenu {
-                NSApplication.shared.mainMenu = savedMenu
-                _savedMainMenu = nil
             }
 
             _captureFocusWindow?.orderOut(nil)
