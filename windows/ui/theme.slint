@@ -1,0 +1,394 @@
+import { Palette } from "std-widgets.slint";
+
+export struct DeviceRowItem {
+    name: string,
+    subtitle: string,
+    badge: string,
+    transport-badge: string,
+    kind: int,        // 0=connected_peer, 1=lan_discovered, 2=lan_saved_ltk, 3=bluetooth
+    os-kind: int,     // 0=windows, 1=macos, 2=phone, 3=other
+    endpoint: string,
+    is-online: bool,
+    has-ltk: bool,
+}
+
+export struct DisplayRowItem {
+    name: string,
+    id: string,
+    resolution: string,
+    physical-mm: string,
+    dpi: string,
+    is-primary: bool,
+}
+
+// Exact design tokens ported from macos/Sources/btScreenApp/Theme.swift (BTScreenTheme)
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // Brand palette
+    out property <color> brand-sapphire: #2470f5;
+    out property <color> brand-cyan: #0db8eb;
+    out property <color> capture-emerald: #14c280;
+    out property <color> capture-teal: #0aa3ad;
+    out property <color> warning-amber: #f0991a;
+    out property <color> danger-coral: #e6454d;
+    out property <color> neutral-slate: #7a8799;
+
+    // Gradients
+    out property <brush> brand-gradient: @linear-gradient(135deg, #2470f5 0%, #0db8eb 100%);
+    out property <brush> capture-gradient: @linear-gradient(135deg, #14c280 0%, #0aa3ad 100%);
+    out property <brush> danger-gradient: @linear-gradient(135deg, #e6454d 0%, #cc3342 100%);
+
+    // Window & surface hierarchy (Light / Dark macOS appearance)
+    out property <color> window-bg: dark ? #161922 : #f3f5f9;
+    out property <color> sidebar-bg: dark ? #1c202b : #ebeff6;
+    out property <color> sidebar-divider: dark ? #2a3040 : #dbe2ee;
+    out property <color> card-bg: dark ? #212633 : #ffffff;
+    out property <color> card-border: dark ? #ffffff1a : #0f172a14;
+    out property <color> card-shadow: dark ? #00000044 : #0f172a10;
+    out property <color> tile-bg: dark ? #ffffff0a : #0f172a09;
+    out property <color> tile-hover: dark ? #ffffff14 : #0f172a12;
+    out property <color> tile-border: dark ? #ffffff14 : #0f172a12;
+    out property <color> input-bg: dark ? #161a24 : #ffffff;
+    out property <color> input-border: dark ? #333c50 : #cbd5e1;
+
+    // Typography
+    out property <color> text-primary: dark ? #f1f5f9 : #0f172a;
+    out property <color> text-secondary: dark ? #94a3b8 : #526074;
+    out property <color> text-tertiary: dark ? #64748b : #8895a7;
+}
+
+// Crisp vector icon drawn from 24x24 SVG path commands
+export component VectorIcon inherits Path {
+    in property <color> icon-color: Theme.text-secondary;
+    in property <bool> filled: false;
+    in property <length> icon-stroke-width: 1.8px;
+
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: filled ? transparent : icon-color;
+    stroke-width: filled ? 0px : icon-stroke-width;
+    fill: filled ? icon-color : transparent;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+// macOS GlassCard container (matches GlassCardModifier)
+export component GlassCard inherits Rectangle {
+    in property <bool> highlighted: false;
+    in property <color> accent-color: Theme.brand-sapphire;
+    in property <length> corner-radius: 12px;
+
+    border-radius: corner-radius;
+    background: highlighted
+        ? (Theme.dark ? #1f2a3c : #f7faff)
+        : Theme.card-bg;
+    border-width: 1px;
+    border-color: highlighted ? accent-color.transparentize(0.55) : Theme.card-border;
+    drop-shadow-blur: highlighted ? 14px : 8px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: highlighted ? accent-color.transparentize(0.84) : Theme.card-shadow;
+}
+
+// Unified Page Header (matches PageHeaderView)
+export component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    height: 30px;
+    alignment: space-between;
+    spacing: 10px;
+
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-size: 19px;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+
+    HorizontalLayout {
+        spacing: 7px;
+        alignment: end;
+        @children
+    }
+}
+
+// Uniform-Height Capsule Status Badge (matches StatusBadgePill)
+export component StatusBadgePill inherits Rectangle {
+    in property <string> text;
+    in property <color> accent: Theme.brand-sapphire;
+    in property <bool> show-dot: true;
+
+    height: 22px;
+    border-radius: 11px;
+    background: accent.transparentize(0.87);
+    border-width: 1px;
+    border-color: accent.transparentize(0.72);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.show-dot: Rectangle {
+            width: 6.5px;
+            height: 6.5px;
+            border-radius: 3.25px;
+            y: (parent.height - self.height) / 2;
+            background: root.accent;
+        }
+
+        Text {
+            text: root.text;
+            color: root.accent;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Section Header with tinted 22x22 icon badge (matches SectionHeaderView)
+export component SectionHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in property <string> icon-commands: "";
+    in property <color> icon-accent: Theme.brand-sapphire;
+
+    alignment: space-between;
+    spacing: 8px;
+    height: 24px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        if root.icon-commands != "": Rectangle {
+            width: 22px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: root.icon-accent.transparentize(0.87);
+
+            VectorIcon {
+                width: 13px;
+                height: 13px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: root.icon-commands;
+                icon-color: root.icon-accent;
+                icon-stroke-width: 2px;
+            }
+        }
+
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: 13.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            color: Theme.text-secondary;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: end;
+        @children
+    }
+}
+
+// Uniform-Height Capsule Pill Button (matches TactilePillButtonStyle)
+// variant: 0=primary (brandGradient), 1=capture (captureGradient), 2=stop (dangerGradient), 3=secondary
+export component TactilePillButton inherits Rectangle {
+    in property <string> label;
+    in property <int> variant: 0;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <string> icon-commands: "";
+    callback clicked();
+
+    height: compact ? 26px : 32px;
+    border-radius: self.height / 2;
+    opacity: enabled ? (touch.pressed ? 0.88 : 1.0) : 0.45;
+
+    background: variant == 0
+        ? Theme.brand-gradient
+        : (variant == 1
+            ? Theme.capture-gradient
+            : (variant == 2
+                ? Theme.danger-gradient
+                : (touch.has-hover ? Theme.tile-hover : Theme.tile-bg)));
+
+    border-width: 1px;
+    border-color: variant == 3
+        ? (Theme.dark ? #ffffff22 : #0f172a1c)
+        : #ffffff38;
+
+    drop-shadow-blur: variant == 3 || !enabled ? 0px : (touch.pressed ? 3px : 8px);
+    drop-shadow-offset-y: variant == 3 || !enabled ? 0px : (touch.pressed ? 1px : 2px);
+    drop-shadow-color: variant == 0
+        ? #2470f538
+        : (variant == 1 ? #14c28038 : (variant == 2 ? #e6454d38 : transparent));
+
+    HorizontalLayout {
+        padding-left: root.compact ? 11px : 15px;
+        padding-right: root.compact ? 11px : 15px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.icon-commands != "": VectorIcon {
+            width: root.compact ? 11.5px : 13px;
+            height: root.compact ? 11.5px : 13px;
+            y: (parent.height - self.height) / 2;
+            commands: root.icon-commands;
+            icon-color: root.variant == 3 ? Theme.text-primary : #ffffff;
+            icon-stroke-width: 2px;
+        }
+
+        Text {
+            text: root.label;
+            color: root.variant == 3 ? Theme.text-primary : #ffffff;
+            font-size: root.compact ? 11.5px : 12.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Realistic Keyboard Keycap Badge (matches KeycapView)
+export component Keycap inherits Rectangle {
+    in property <string> label;
+    in property <bool> compact: true;
+
+    height: compact ? 20px : 23px;
+    min-width: compact ? 22px : 26px;
+    border-radius: compact ? 5px : 6px;
+    background: Theme.dark ? #ffffff1d : #0f172a0f;
+    border-width: 1px;
+    border-color: Theme.dark ? #ffffff2e : #0f172a24;
+
+    HorizontalLayout {
+        padding-left: compact ? 5px : 7px;
+        padding-right: compact ? 5px : 7px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: compact ? 10.5px : 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// macOS-style Pill Toggle Switch
+export component MacToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <color> active-color: Theme.brand-sapphire;
+    callback toggled(bool);
+
+    width: 34px;
+    height: 19px;
+    border-radius: 9.5px;
+    opacity: enabled ? 1.0 : 0.45;
+    background: checked ? active-color : (Theme.dark ? #3a4254 : #cbd5e1);
+    animate background { duration: 150ms; easing: ease-out; }
+
+    Rectangle {
+        width: 15px;
+        height: 15px;
+        border-radius: 7.5px;
+        y: 2px;
+        x: root.checked ? 17px : 2px;
+        background: #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000033;
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// macOS Sidebar Navigation Row (matches SidebarRow)
+export component SidebarRow inherits Rectangle {
+    in property <string> title;
+    in property <string> icon-commands;
+    in property <bool> selected: false;
+    in property <bool> show-badge: false;
+    in property <color> badge-color: Theme.brand-sapphire;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 8px;
+    background: selected
+        ? Theme.brand-sapphire.transparentize(0.86)
+        : (touch.has-hover ? (Theme.dark ? #ffffff0c : #0f172a0b) : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 9px;
+            alignment: start;
+
+            VectorIcon {
+                width: 15px;
+                height: 15px;
+                y: (parent.height - self.height) / 2;
+                commands: root.icon-commands;
+                icon-color: root.selected ? Theme.brand-sapphire : Theme.text-secondary;
+                icon-stroke-width: root.selected ? 2.1px : 1.75px;
+            }
+
+            Text {
+                text: root.title;
+                color: root.selected ? Theme.text-primary : Theme.text-secondary;
+                font-size: 13px;
+                font-weight: root.selected ? 600 : 500;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.show-badge: Rectangle {
+            width: 6.5px;
+            height: 6.5px;
+            border-radius: 3.25px;
+            y: (parent.height - self.height) / 2;
+            background: root.badge-color;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "protocol_version": 1,
+  "description": "Shared cross-platform golden test vectors for btScreen Wire Protocol v1 (macOS CryptoKit <-> Windows Rust ring + curve25519-dalek).",
+  "binary_frames": [
+    {
+      "name": "client_hello_pair",
+      "frame_type": 1,
+      "fields": {
+        "version": 1,
+        "mode": 0,
+        "client_ephemeral_pub_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "client_nonce_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "client_device_id_hex": "11111111222233334444555555555555"
+      },
+      "wire_hex": "010100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf11111111222233334444555555555555"
+    },
+    {
+      "name": "server_hello_ok",
+      "frame_type": 2,
+      "fields": {
+        "version": 1,
+        "status": 0,
+        "server_ephemeral_pub_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "server_nonce_hex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+        "server_device_id_hex": "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
+        "server_mac_hex": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeffe0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+      },
+      "wire_hex": "020100202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3fb0b1b2b3b4b5b6b7b8b9babbbcbdbebfaaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaaf0f1f2f3f4f5f6f7f8f9fafbfcfdfeffe0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+    },
+    {
+      "name": "client_auth",
+      "frame_type": 3,
+      "fields": {
+        "client_mac_hex": "0f1e2d3c4b5a69788796a5b4c3d2e1f00123456789abcdef0123456789abcdef"
+      },
+      "wire_hex": "030f1e2d3c4b5a69788796a5b4c3d2e1f00123456789abcdef0123456789abcdef"
+    },
+    {
+      "name": "heartbeat_ping",
+      "frame_type": 17,
+      "fields": {
+        "timestamp_ms": 1700000000123
+      },
+      "wire_hex": "110000018bcfe5687b"
+    },
+    {
+      "name": "heartbeat_pong",
+      "frame_type": 18,
+      "fields": {
+        "timestamp_ms": 1700000000123
+      },
+      "wire_hex": "120000018bcfe5687b"
+    },
+    {
+      "name": "enter_edge_right_mid",
+      "frame_type": 19,
+      "fields": {
+        "edge": 1,
+        "normalized_ratio": 0.5,
+        "display_index": 1
+      },
+      "wire_hex": "13013f00000001"
+    },
+    {
+      "name": "return_edge_left_quarter",
+      "frame_type": 20,
+      "fields": {
+        "edge": 0,
+        "normalized_ratio": 0.25,
+        "display_index": 0
+      },
+      "wire_hex": "14003e80000000"
+    },
+    {
+      "name": "release_all",
+      "frame_type": 21,
+      "fields": {},
+      "wire_hex": "15"
+    },
+    {
+      "name": "keyboard_shift_a",
+      "frame_type": 32,
+      "fields": {
+        "modifiers": 2,
+        "reserved": 0,
+        "keys": [
+          4,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "wire_hex": "200200040000000000"
+    },
+    {
+      "name": "pointer_basic",
+      "frame_type": 33,
+      "fields": {
+        "buttons": 1,
+        "dx": 12,
+        "dy": -8,
+        "wheel_v": 1,
+        "wheel_h": -2
+      },
+      "wire_hex": "21010cf801fe"
+    },
+    {
+      "name": "pointer_high_res",
+      "frame_type": 34,
+      "fields": {
+        "buttons": 3,
+        "dx": 320,
+        "dy": -160,
+        "wheel_v": 120,
+        "wheel_h": -60,
+        "flags": 1
+      },
+      "wire_hex": "22030140ff600078ffc401"
+    },
+    {
+      "name": "consumer_volume_up",
+      "frame_type": 35,
+      "fields": {
+        "bitmask": 1024
+      },
+      "wire_hex": "230004"
+    },
+    {
+      "name": "clipboard_chunk_final",
+      "frame_type": 50,
+      "fields": {
+        "ticket_id_hex": "0123456789abcdef0123456789abcdef",
+        "seq": 2,
+        "is_final": true,
+        "data_hex": "68656c6c6f"
+      },
+      "wire_hex": "320123456789abcdef0123456789abcdef000000020168656c6c6f"
+    },
+    {
+      "name": "clipboard_ack_ok",
+      "frame_type": 51,
+      "fields": {
+        "ticket_id_hex": "0123456789abcdef0123456789abcdef",
+        "status": 0
+      },
+      "wire_hex": "330123456789abcdef0123456789abcdef00"
+    },
+    {
+      "name": "file_chunk_initial",
+      "frame_type": 53,
+      "fields": {
+        "transfer_id_hex": "fedcba9876543210fedcba9876543210",
+        "seq": 0,
+        "is_final": false,
+        "data_hex": "deadbeef"
+      },
+      "wire_hex": "35fedcba9876543210fedcba98765432100000000000deadbeef"
+    },
+    {
+      "name": "file_ack_checksum_mismatch",
+      "frame_type": 54,
+      "fields": {
+        "transfer_id_hex": "fedcba9876543210fedcba9876543210",
+        "status": 2
+      },
+      "wire_hex": "36fedcba9876543210fedcba987654321002"
+    }
+  ],
+  "crypto_handshake": {
+    "pairing_code": "482913",
+    "client_ephemeral_priv_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "server_ephemeral_priv_hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+    "client_nonce_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "server_nonce_hex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "client_device_id_hex": "11111111222233334444555555555555",
+    "server_device_id_hex": "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
+    "c2s_seq0_plaintext_hex": "200200040000000000",
+    "s2c_seq0_plaintext_hex": "110000018bcfe5687b",
+    "expected": {
+      "client_ephemeral_pub_hex": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+      "server_ephemeral_pub_hex": "5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b",
+      "pair_secret_hex": "264d54fece2e4872e39d9c40563c209f01a41cccc6c6cc5eff33afe3b74b0f59",
+      "ecdh_shared_hex": "a84dc7c3c8f058b1b2dc4cd1e9b5dc0a7987f88b6a9564cde3391fc421159e77",
+      "auth_key_hex": "331c1941775e0fc6f7049ef0d06554bdce64cf1652e95a613e89f398d613de22",
+      "c2s_key_hex": "d1603b616388ce36904fbd62276f0394f1715a59e317571263b95495a22fb082",
+      "s2c_key_hex": "a8a4fdcfe85dbe215579152722a4c64b45f78fb2d6132d2a29e6197884bc4504",
+      "ltk_hex": "52ab129dd08559509c3b6e24062409f100122b5dc32cac82639a0b23c9b5a128",
+      "client_hello_hex": "01010007a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7ca0a1a2a3a4a5a6a7a8a9aaabacadaeaf11111111222233334444555555555555",
+      "server_hello_hex": "0201005869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67bb0b1b2b3b4b5b6b7b8b9babbbcbdbebfaaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaaefcb8bc3567ac5df9c1dbe77abc347ed0e55cdec6a81cbf80e130d3214398af7",
+      "server_mac_hex": "efcb8bc3567ac5df9c1dbe77abc347ed0e55cdec6a81cbf80e130d3214398af7",
+      "client_auth_hex": "031a83e52a19cd142a0483e810c3c7dafe884faef54a48fb3fd3dd32b3df045ac2",
+      "client_mac_hex": "1a83e52a19cd142a0483e810c3c7dafe884faef54a48fb3fd3dd32b3df045ac2",
+      "c2s_seq0_ciphertext_hex": "22d6c6a12be8de3223d8ded0ffcea8bbfd4fb75d6278c02baf",
+      "s2c_seq0_ciphertext_hex": "104c33b145551efa5d42b0fb7d312f32e5e5a7fe4ea977ab41"
+    }
+  },
+  "scancode_mappings": [
+    {
+      "name": "KeyA",
+      "hid_usage": 4,
+      "scancode": 30,
+      "extended": false
+    },
+    {
+      "name": "KeyZ",
+      "hid_usage": 29,
+      "scancode": 44,
+      "extended": false
+    },
+    {
+      "name": "Digit1",
+      "hid_usage": 30,
+      "scancode": 2,
+      "extended": false
+    },
+    {
+      "name": "Digit0",
+      "hid_usage": 39,
+      "scancode": 11,
+      "extended": false
+    },
+    {
+      "name": "Enter",
+      "hid_usage": 40,
+      "scancode": 28,
+      "extended": false
+    },
+    {
+      "name": "Escape",
+      "hid_usage": 41,
+      "scancode": 1,
+      "extended": false
+    },
+    {
+      "name": "Backspace",
+      "hid_usage": 42,
+      "scancode": 14,
+      "extended": false
+    },
+    {
+      "name": "Tab",
+      "hid_usage": 43,
+      "scancode": 15,
+      "extended": false
+    },
+    {
+      "name": "Space",
+      "hid_usage": 44,
+      "scancode": 57,
+      "extended": false
+    },
+    {
+      "name": "CapsLock",
+      "hid_usage": 57,
+      "scancode": 58,
+      "extended": false
+    },
+    {
+      "name": "F1",
+      "hid_usage": 58,
+      "scancode": 59,
+      "extended": false
+    },
+    {
+      "name": "F12",
+      "hid_usage": 69,
+      "scancode": 88,
+      "extended": false
+    },
+    {
+      "name": "PrintScreen",
+      "hid_usage": 70,
+      "scancode": 55,
+      "extended": true
+    },
+    {
+      "name": "Insert",
+      "hid_usage": 73,
+      "scancode": 82,
+      "extended": true
+    },
+    {
+      "name": "Home",
+      "hid_usage": 74,
+      "scancode": 71,
+      "extended": true
+    },
+    {
+      "name": "PageUp",
+      "hid_usage": 75,
+      "scancode": 73,
+      "extended": true
+    },
+    {
+      "name": "Delete",
+      "hid_usage": 76,
+      "scancode": 83,
+      "extended": true
+    },
+    {
+      "name": "End",
+      "hid_usage": 77,
+      "scancode": 79,
+      "extended": true
+    },
+    {
+      "name": "PageDown",
+      "hid_usage": 78,
+      "scancode": 81,
+      "extended": true
+    },
+    {
+      "name": "RightArrow",
+      "hid_usage": 79,
+      "scancode": 77,
+      "extended": true
+    },
+    {
+      "name": "LeftArrow",
+      "hid_usage": 80,
+      "scancode": 75,
+      "extended": true
+    },
+    {
+      "name": "DownArrow",
+      "hid_usage": 81,
+      "scancode": 80,
+      "extended": true
+    },
+    {
+      "name": "UpArrow",
+      "hid_usage": 82,
+      "scancode": 72,
+      "extended": true
+    },
+    {
+      "name": "NumLock",
+      "hid_usage": 83,
+      "scancode": 69,
+      "extended": true
+    },
+    {
+      "name": "KeypadDivide",
+      "hid_usage": 84,
+      "scancode": 53,
+      "extended": true
+    },
+    {
+      "name": "KeypadEnter",
+      "hid_usage": 88,
+      "scancode": 28,
+      "extended": true
+    },
+    {
+      "name": "Keypad0",
+      "hid_usage": 98,
+      "scancode": 82,
+      "extended": false
+    },
+    {
+      "name": "IsoBackslash",
+      "hid_usage": 100,
+      "scancode": 86,
+      "extended": false
+    },
+    {
+      "name": "Application",
+      "hid_usage": 101,
+      "scancode": 93,
+      "extended": true
+    },
+    {
+      "name": "F13",
+      "hid_usage": 104,
+      "scancode": 100,
+      "extended": false
+    },
+    {
+      "name": "LeftControl",
+      "hid_usage": 224,
+      "scancode": 29,
+      "extended": false
+    },
+    {
+      "name": "LeftShift",
+      "hid_usage": 225,
+      "scancode": 42,
+      "extended": false
+    },
+    {
+      "name": "LeftAlt",
+      "hid_usage": 226,
+      "scancode": 56,
+      "extended": false
+    },
+    {
+      "name": "LeftGUI",
+      "hid_usage": 227,
+      "scancode": 91,
+      "extended": true
+    },
+    {
+      "name": "RightControl",
+      "hid_usage": 228,
+      "scancode": 29,
+      "extended": true
+    },
+    {
+      "name": "RightShift",
+      "hid_usage": 229,
+      "scancode": 54,
+      "extended": false
+    },
+    {
+      "name": "RightAlt",
+      "hid_usage": 230,
+      "scancode": 56,
+      "extended": true
+    },
+    {
+      "name": "RightGUI",
+      "hid_usage": 231,
+      "scancode": 92,
+      "extended": true
+    }
+  ]
+}

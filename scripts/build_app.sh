@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+MACOS_PKG_DIR="$ROOT_DIR/macos"
 BUILD_DIR="$ROOT_DIR/build"
 APP_NAME="btScreen"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
@@ -15,8 +16,8 @@ SHORTCUTS_BUILD_DIR="$BUILD_DIR/Shortcuts"
 STUB_NAME="BTScreenDeviceStub"
 BUNDLE_ID="com.btscreen.app"
 STUB_BUNDLE_ID="com.btscreen.devicestub.helper"
-APP_VERSION="${APP_VERSION:-1.3.4}"
-BUILD_NUMBER="${BUILD_NUMBER:-8}"
+APP_VERSION="${APP_VERSION:-1.4.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-9}"
 GITHUB_REPO="${GITHUB_REPO:-redPeak5421/btScreen}"
 UNIVERSAL_BUILD="${UNIVERSAL_BUILD:-0}"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
@@ -43,7 +44,12 @@ else
     echo "==> [1/6] Building $APP_NAME & $STUB_NAME (release) via Swift Package Manager..."
 fi
 
-cd "$ROOT_DIR"
+if [[ ! -f "$MACOS_PKG_DIR/Package.swift" ]]; then
+    echo "Error: macOS Swift package not found at $MACOS_PKG_DIR/Package.swift" >&2
+    exit 1
+fi
+
+cd "$MACOS_PKG_DIR"
 swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
 
 BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
@@ -118,9 +124,15 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>btScreen 需要使用蓝牙将本机 Mac 广播为标准蓝牙键鼠外设，以便在无需 Apple ID 或 iPhone App 的情况下直连控制您的 iPhone。</string>
+    <string>btScreen 需要使用蓝牙将本机 Mac 广播为标准蓝牙键鼠外设，以便在无需 Apple ID 或客户端的情况下直连控制您的 iPhone、iPad 或 Windows 电脑。</string>
     <key>NSBluetoothPeripheralUsageDescription</key>
-    <string>btScreen 需要使用蓝牙将本机 Mac 广播为标准蓝牙键鼠外设，以便在无需 Apple ID 或 iPhone App 的情况下直连控制您的 iPhone。</string>
+    <string>btScreen 需要使用蓝牙将本机 Mac 广播为标准蓝牙键鼠外设，以便在无需 Apple ID 或客户端的情况下直连控制您的 iPhone、iPad 或 Windows 电脑。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>btScreen 需要访问本地局域网以发现并加密连接同网段的 Windows 助手（btScreen-WinAgent）及进行局域网文件与剪贴板高速互传。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_btscreen._tcp</string>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
