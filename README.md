@@ -67,3 +67,9 @@ swift test
 - `Sources/BTScreenUpdate`：GitHub Releases 语义化版本检测、分块下载进度、`SHA256SUMS.txt` / GitHub `digest` 完整性校验、代码签名校验与原子回滚替换重启器。
 - `Sources/BTScreenDeviceStub`：轻量级 `⌘+Tab` 单设备独立应用代理进程。
 - `Sources/btScreenApp`：原生 SwiftUI + AppKit 主控界面、可视化多屏画板、版本更新管理页、屏幕边缘拖拽投送浮层、菜单栏弹窗与顶部状态胶囊 HUD。
+
+---
+
+## 路线图（Roadmap）
+
+- [Windows 电脑无缝衔接技术方案与路线图](docs/WINDOWS_INTEGRATION_PLAN.md)：涵盖**阶段一（纯蓝牙免安装直连 Windows）**与**阶段二（局域网双向通用控制助手 `btScreen-WinAgent`）**的完整架构与实施计划。
