@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.4.0 or 1.4.0-rc.1, without leading v)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as GitHub Pre-release (auto-enabled if version contains '-')"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Compute version, tag, and prerelease flag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW#v}"
+          VERSION="${VERSION#V}"
+          IS_PRE="false"
+          if [[ "$VERSION" == *-* ]] || [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            IS_PRE="true"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=${VERSION}, tag=v${VERSION}, prerelease=${IS_PRE}"
+
+  build-macos:
+    name: Build macOS Universal (.dmg / .pkg / .zip)
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run macOS Swift tests
+        run: swift test --package-path macos
+
+      - name: Build & package macOS Universal release
+        env:
+          APP_VERSION: ${{ needs.resolve-version.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          bash scripts/package_release.sh
+          mv build/dist/SHA256SUMS.txt build/dist/SHA256SUMS-macos.txt
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-artifacts
+          path: |
+            build/dist/btScreen-*-macOS-Universal.dmg
+            build/dist/btScreen-*-macOS-Universal.pkg
+            build/dist/btScreen-*-macOS-Universal.zip
+            build/dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64 Installer (btScreen-Setup.exe)
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Inno Setup 6 already installed."
+          }
+
+      - name: Run Windows unit & protocol vector tests
+        run: cargo test --manifest-path windows/Cargo.toml
+
+      - name: Build Windows x64 Inno Setup installer
+        shell: pwsh
+        run: |
+          ./scripts/build_win_agent.ps1 -Version "${{ needs.resolve-version.outputs.version }}"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: |
+            build/dist/btScreen-Setup-*-windows-x64.exe
+            build/dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Merge SHA256SUMS & Publish GitHub Release
+    needs: [resolve-version, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release-artifacts
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: dist
+
+      - name: Merge unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat dist/SHA256SUMS-macos.txt dist/SHA256SUMS-windows.txt > dist/SHA256SUMS.txt
+          rm -f dist/SHA256SUMS-macos.txt dist/SHA256SUMS-windows.txt
+          echo "==> Unified release directory:"
+          ls -lh dist/
+          echo "==> Unified SHA256SUMS.txt:"
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          PRERELEASE: ${{ needs.resolve-version.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PRE_ARGS=()
+          TITLE="btScreen ${TAG}"
+          if [[ "$PRERELEASE" == "true" ]]; then
+            PRE_ARGS=(--prerelease)
+            TITLE="btScreen ${TAG} (Preview)"
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$REPO"
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --prerelease --title "$TITLE" --repo "$REPO"
+            fi
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$REPO" \
+              --title "$TITLE" \
+              "${PRE_ARGS[@]}" \
+              --generate-notes
+          fi

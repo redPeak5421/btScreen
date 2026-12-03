@@ -8,8 +8,9 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 DIST_DIR="$BUILD_DIR/dist"
 APP_NAME="btScreen"
-APP_VERSION="${APP_VERSION:-1.3.4}"
-BUILD_NUMBER="${BUILD_NUMBER:-8}"
+APP_VERSION="${APP_VERSION:-1.4.0}"
+PKG_VERSION="${APP_VERSION%%-*}"
+BUILD_NUMBER="${BUILD_NUMBER:-9}"
 BUNDLE_ID="com.btscreen.app"
 
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
@@ -129,7 +130,7 @@ pkgbuild \
     --root "$PKG_ROOT" \
     --component-plist "$COMPONENT_PLIST" \
     --identifier "${BUNDLE_ID}.pkg" \
-    --version "$APP_VERSION" \
+    --version "$PKG_VERSION" \
     --install-location "/" \
     "$RAW_COMPONENT_PKG" >/dev/null
 
@@ -155,14 +156,14 @@ cat > "$DIST_XML" <<EOF
     <choice id="${BUNDLE_ID}.pkg" visible="false">
         <pkg-ref id="${BUNDLE_ID}.pkg"/>
     </choice>
-    <pkg-ref id="${BUNDLE_ID}.pkg" version="${APP_VERSION}" onConclusion="none">btscreen-component.pkg</pkg-ref>
+    <pkg-ref id="${BUNDLE_ID}.pkg" version="${PKG_VERSION}" onConclusion="none">btscreen-component.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 
 productbuild \
     --distribution "$DIST_XML" \
     --package-path "$PKG_WORK" \
-    --version "$APP_VERSION" \
+    --version "$PKG_VERSION" \
     "$PKG_PATH" >/dev/null
 
 # 4. Create Distributable .zip Archive (preserving macOS extended attributes & signatures)

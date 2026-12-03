@@ -45,3 +45,10 @@ dist/
 *.p12
 *.cer
 *.mobileprovision
+
+# Windows Rust Agent
+windows/target/
+*.exe
+*.pdb
+*.msi
+

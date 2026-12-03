@@ -1,0 +1,688 @@
+import { Theme, GlassCard, SectionHeader, StatusBadgePill, MacToggleSwitch, VectorIcon } from "theme.slint";
+
+component CanvasMiniChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <color> active-bg: Theme.brand-sapphire;
+    in property <length> chip-radius: 9px;
+    callback clicked();
+
+    height: 18px;
+    border-radius: chip-radius;
+    background: selected ? active-bg : (touch.has-hover ? #ffffff1e : transparent);
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.selected ? #ffffff : #ffffffb8;
+            font-size: 9.5px;
+            font-weight: root.selected ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 1:1 recreation of macos/Sources/btScreenApp/DisplayCanvasView.swift in Slint
+export component DisplayCanvasCard inherits GlassCard {
+    in property <bool> is-connected: false;
+    in property <bool> is-capturing: false;
+    in-out property <bool> enable-edge-transition: true;
+
+    // Local Windows display (true EDID scale)
+    in property <string> local-display-name: "Windows";
+    in property <string> local-display-spec: "检测中…";
+    in property <string> local-display-edid: "";
+    in property <int> local-display-count: 1;
+    in property <length> local-tile-w: 168px;
+    in property <length> local-tile-h: 96px;
+    in property <float> local-cursor-u: 0.72;
+    in property <float> local-cursor-v: 0.48;
+
+    // Docked remote peer display
+    in property <string> remote-peer-name: "待连接对端";
+    in property <int> remote-os-kind: 0;      // 0=Windows, 1=macOS, 2=iOS/Phone
+    in property <int> remote-preset-index: 1; // 0=14", 1=16", 2=24", 3=27", 4=iPhone, 5=iPad
+    in property <string> remote-size-label: "16\"";
+    in property <length> remote-tile-w: 132px;
+    in property <length> remote-tile-h: 82px;
+    in-out property <int> peer-edge-index: 1;       // 0=left, 1=right, 2=top, 3=bottom
+    in-out property <float> peer-offset-ratio: 0.5; // 0.0..1.0 along edge
+    in property <string> entry-range-text: "真实比例 · 右侧 14%–86% 区域滑入";
+
+    callback edge-changed(int);
+    callback remote-os-changed(int);
+    callback remote-preset-changed(int);
+    callback edge-transition-toggled(bool);
+    callback canvas-drag-to(length, length, length, length);
+
+    height: 230px;
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 9px;
+
+        // Card Header matching DisplayCanvasView.swift SectionHeaderView
+        SectionHeader {
+            title: "屏幕位置排列";
+            subtitle: "按真实 EDID 尺寸比例显示 · 拖动对端设备对齐边缘，滑过绿线进入";
+            icon-commands: "M2 5h13v10H2z M15 9h7v8h-7z M6 19h5 M17 20h3";
+            icon-accent: Theme.brand-sapphire;
+
+            if root.is-capturing: StatusBadgePill {
+                text: "控制中";
+                accent: Theme.capture-emerald;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: center;
+
+                Text {
+                    text: "滑过边缘自动进入";
+                    color: Theme.text-secondary;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+
+                MacToggleSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked <=> root.enable-edge-transition;
+                    active-color: Theme.capture-emerald;
+                    toggled(val) => { root.edge-transition-toggled(val); }
+                }
+            }
+        }
+
+        // Deep Midnight Blueprint Canvas
+        canvas := Rectangle {
+            vertical-stretch: 1;
+            border-radius: 11px;
+            background: @linear-gradient(135deg, #141a26 0%, #0f141f 100%);
+            border-width: 1px;
+            border-color: root.is-capturing ? #14c2806e : #ffffff1a;
+            clip: true;
+
+            property <bool> is-horizontal: root.peer-edge-index == 0 || root.peer-edge-index == 1;
+            property <length> usable-h: max(100px, self.height - 28px);
+            property <length> gap: 5px;
+            property <float> v-scale: is-horizontal
+                ? 1.0
+                : min(1.0, (usable-h - 14px) / max(1px, root.local-tile-h + root.remote-tile-h + gap));
+            property <length> l-w: root.local-tile-w * v-scale;
+            property <length> l-h: root.local-tile-h * v-scale;
+            property <length> r-w: root.remote-tile-w * v-scale;
+            property <length> r-h: root.remote-tile-h * v-scale;
+
+            property <length> group-w: l-w + gap + r-w;
+            property <length> group-h: l-h + gap + r-h;
+            property <length> start-x: (self.width - group-w) / 2;
+            property <length> start-y: (usable-h - group-h) / 2 + 2px;
+
+            property <length> local-x: root.peer-edge-index == 0
+                ? (start-x + r-w + gap)
+                : (root.peer-edge-index == 1
+                    ? start-x
+                    : (self.width - l-w) / 2);
+            property <length> local-y: root.peer-edge-index == 2
+                ? (start-y + r-h + gap)
+                : (root.peer-edge-index == 3
+                    ? start-y
+                    : (usable-h - l-h) / 2 + 2px);
+
+            property <length> raw-remote-x: root.peer-edge-index == 0
+                ? start-x
+                : (root.peer-edge-index == 1
+                    ? (start-x + l-w + gap)
+                    : (local-x - r-w * 0.25 + (l-w - r-w * 0.5) * root.peer-offset-ratio));
+            property <length> raw-remote-y: root.peer-edge-index == 2
+                ? start-y
+                : (root.peer-edge-index == 3
+                    ? (start-y + l-h + gap)
+                    : (local-y - r-h * 0.25 + (l-h - r-h * 0.5) * root.peer-offset-ratio));
+
+            property <length> remote-x: max(10px, min(self.width - r-w - 10px, raw-remote-x));
+            property <length> remote-y: max(6px, min(usable-h - r-h - 4px, raw-remote-y));
+
+            property <length> seam-v-top: max(local-y, remote-y) + 4px;
+            property <length> seam-v-bot: min(local-y + l-h, remote-y + r-h) - 4px;
+            property <length> seam-h-left: max(local-x, remote-x) + 4px;
+            property <length> seam-h-right: min(local-x + l-w, remote-x + r-w) - 4px;
+
+            property <bool> is-dragging-remote: false;
+
+            // Subtle Precision Blueprint Grid Lines (single vector draw call)
+            Path {
+                width: parent.width;
+                height: parent.height;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 640;
+                viewbox-height: 180;
+                stroke: #ffffff0c;
+                stroke-width: 1px;
+                commands: "M0 24 H640 M0 48 H640 M0 72 H640 M0 96 H640 M0 120 H640 M0 144 H640 M32 0 V180 M64 0 V180 M96 0 V180 M128 0 V180 M160 0 V180 M192 0 V180 M224 0 V180 M256 0 V180 M288 0 V180 M320 0 V180 M352 0 V180 M384 0 V180 M416 0 V180 M448 0 V180 M480 0 V180 M512 0 V180 M544 0 V180 M576 0 V180 M608 0 V180";
+            }
+
+            // Full-canvas drag TouchArea (sits underneath bottom HUD pills so pill buttons stay clickable)
+            drag-area := TouchArea {
+                width: parent.width;
+                height: parent.height;
+                mouse-cursor: canvas.is-dragging-remote ? grabbing : default;
+
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        if (self.mouse-x >= canvas.remote-x - 8px
+                            && self.mouse-x <= canvas.remote-x + canvas.r-w + 8px
+                            && self.mouse-y >= canvas.remote-y - 8px
+                            && self.mouse-y <= canvas.remote-y + canvas.r-h + 8px) {
+                            canvas.is-dragging-remote = true;
+                        }
+                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                        canvas.is-dragging-remote = false;
+                    }
+                }
+
+                moved => {
+                    if (canvas.is-dragging-remote) {
+                        root.canvas-drag-to(self.mouse-x, self.mouse-y, canvas.width, canvas.usable-h);
+                    }
+                }
+            }
+
+            // Glowing Emerald Entry Seam Capsule
+            Rectangle {
+                width: canvas.is-horizontal ? 3.5px : max(10px, canvas.seam-h-right - canvas.seam-h-left);
+                height: canvas.is-horizontal ? max(10px, canvas.seam-v-bot - canvas.seam-v-top) : 3.5px;
+                x: root.peer-edge-index == 0
+                    ? (canvas.local-x - 4.25px)
+                    : (root.peer-edge-index == 1
+                        ? (canvas.local-x + canvas.l-w + 0.75px)
+                        : canvas.seam-h-left);
+                y: root.peer-edge-index == 2
+                    ? (canvas.local-y - 4.25px)
+                    : (root.peer-edge-index == 3
+                        ? (canvas.local-y + canvas.l-h + 0.75px)
+                        : canvas.seam-v-top);
+                border-radius: 2px;
+                background: (root.is-capturing || root.enable-edge-transition) ? #14c280f5 : #14c28088;
+                drop-shadow-blur: root.is-capturing ? 10px : 6px;
+                drop-shadow-color: #14c280cc;
+            }
+
+            // Central Local Windows Display Tile (True Scale + Ruler Ticks + Win11 Taskbar + Live Cursor)
+            Rectangle {
+                x: canvas.local-x;
+                y: canvas.local-y;
+                width: canvas.l-w;
+                height: canvas.l-h;
+                border-radius: 8px;
+                background: @linear-gradient(135deg, #2470f548 0%, #192133 100%);
+                border-width: root.is-capturing ? 1px : 1.5px;
+                border-color: root.is-capturing ? #ffffff38 : Theme.brand-cyan;
+                drop-shadow-blur: root.is-capturing ? 4px : 10px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: root.is-capturing ? #00000044 : #2470f555;
+                clip: true;
+
+                // Top bezel sheen
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 2px;
+                    background: #ffffff18;
+                }
+
+                // Bottom Windows 11 centered taskbar strip
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 6px;
+                    width: parent.width;
+                    height: 6px;
+                    background: #ffffff18;
+
+                    Rectangle {
+                        width: min(parent.width * 0.30, 34px);
+                        height: 2.5px;
+                        border-radius: 1.25px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: #ffffff5c;
+                    }
+                }
+
+                // 25% / 50% / 75% Edge Ruler Ticks (just like macOS DisplayCanvasView)
+                Path {
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 100;
+                    viewbox-height: 100;
+                    stroke: #ffffff38;
+                    stroke-width: 1px;
+                    commands: "M1 25 H4 M1 50 H5.5 M1 75 H4 M96 25 H99 M94.5 50 H99 M96 75 H99 M25 1 V4 M50 1 V5.5 M75 1 V4 M25 96 V99 M50 94.5 V99 M75 96 V99";
+                }
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+                    alignment: center;
+
+                    VectorIcon {
+                        width: canvas.is-horizontal ? 16px : 12px;
+                        height: canvas.is-horizontal ? 16px : 12px;
+                        x: (parent.width - self.width) / 2;
+                        commands: "M3 4h18v12H3z M8 20h8 M12 16v4";
+                        icon-color: root.is-capturing ? #ffffff99 : Theme.brand-cyan;
+                        icon-stroke-width: 1.9px;
+                    }
+
+                    Text {
+                        text: root.local-display-name;
+                        color: root.is-capturing ? #ffffffb8 : #ffffff;
+                        font-size: canvas.is-horizontal ? 11px : 9.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if canvas.is-horizontal && canvas.l-h >= 72px: Text {
+                        text: root.local-display-edid != "" ? root.local-display-edid : root.local-display-spec;
+                        color: #ffffff88;
+                        font-size: 9px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // Live Cyan Cursor Dot inside local screen
+                if !root.is-capturing: Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    x: 4px + (parent.width - 18px) * clamp(root.local-cursor-u, 0.0, 1.0);
+                    y: 4px + (parent.height - 18px) * clamp(root.local-cursor-v, 0.0, 1.0);
+                    background: #0db8eb55;
+
+                    Rectangle {
+                        width: 5.5px;
+                        height: 5.5px;
+                        border-radius: 2.75px;
+                        x: 2.25px;
+                        y: 2.25px;
+                        background: Theme.brand-cyan;
+
+                        Rectangle {
+                            width: 2px;
+                            height: 2px;
+                            border-radius: 1px;
+                            x: 1.75px;
+                            y: 1.75px;
+                            background: #ffffff;
+                        }
+                    }
+                }
+            }
+
+            // Docked Remote Peer Tile (Draggable, Hardware Bezel Silhouette)
+            Rectangle {
+                x: canvas.remote-x;
+                y: canvas.remote-y;
+                width: canvas.r-w;
+                height: canvas.r-h;
+                border-radius: root.remote-os-kind == 1 ? 8px : 6px;
+                background: root.is-capturing
+                    ? @linear-gradient(180deg, #14c28052 0%, #161e2e 100%)
+                    : (root.is-connected
+                        ? @linear-gradient(180deg, #0db8eb3d 0%, #161e2e 100%)
+                        : @linear-gradient(180deg, #ffffff12 0%, #141a26 100%));
+                border-width: (root.is-capturing || canvas.is-dragging-remote || root.is-connected) ? 1.5px : 1px;
+                border-color: root.is-capturing
+                    ? Theme.capture-emerald
+                    : (canvas.is-dragging-remote
+                        ? Theme.brand-cyan
+                        : (root.is-connected ? #14c280e0 : #ffffff45));
+                drop-shadow-blur: (root.is-capturing || canvas.is-dragging-remote) ? 10px : 4px;
+                drop-shadow-color: root.is-capturing
+                    ? #14c28070
+                    : (canvas.is-dragging-remote ? #0db8eb66 : #00000044);
+                clip: true;
+
+                // iOS / Phone Dynamic Island & home indicator silhouette
+                if root.remote-os-kind == 2: Rectangle {
+                    width: min(parent.width * 0.36, 16px);
+                    height: 3px;
+                    border-radius: 1.5px;
+                    x: (parent.width - self.width) / 2;
+                    y: 4px;
+                    background: #ffffff44;
+                }
+                if root.remote-os-kind == 2: Rectangle {
+                    width: min(parent.width * 0.38, 18px);
+                    height: 2px;
+                    border-radius: 1px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 5px;
+                    background: #ffffff38;
+                }
+
+                // macOS top Menu Bar + bottom Dock silhouette
+                if root.remote-os-kind == 1: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 5px;
+                    background: #ffffff20;
+                }
+                if root.remote-os-kind == 1: Rectangle {
+                    width: min(parent.width * 0.28, 30px);
+                    height: 3px;
+                    border-radius: 1.5px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 6px;
+                    background: #ffffff38;
+                }
+
+                // Windows bottom centered taskbar silhouette
+                if root.remote-os-kind == 0: Rectangle {
+                    x: 0px;
+                    y: parent.height - 5px;
+                    width: parent.width;
+                    height: 5px;
+                    background: #ffffff14;
+
+                    Rectangle {
+                        width: min(parent.width * 0.30, 26px);
+                        height: 2px;
+                        border-radius: 1px;
+                        x: (parent.width - self.width) / 2;
+                        y: 1.5px;
+                        background: #ffffff44;
+                    }
+                }
+
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 2px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+
+                        VectorIcon {
+                            width: canvas.is-horizontal ? 13px : 11px;
+                            height: canvas.is-horizontal ? 13px : 11px;
+                            y: (parent.height - self.height) / 2;
+                            commands: root.remote-os-kind == 2
+                                ? "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h.01"
+                                : (root.remote-os-kind == 1
+                                    ? "M4 5h16v10H4z M2 18h20"
+                                    : "M3 4h18v12H3z M8 20h8 M12 16v4");
+                            icon-color: root.is-connected ? Theme.capture-emerald : #ffffff99;
+                            icon-stroke-width: 1.9px;
+                        }
+
+                        Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            y: (parent.height - self.height) / 2;
+                            background: root.is-connected ? Theme.capture-emerald : Theme.neutral-slate;
+                        }
+                    }
+
+                    if canvas.r-w >= 54px: Text {
+                        text: root.remote-peer-name;
+                        color: root.is-connected ? #ffffff : #ffffffcc;
+                        font-size: canvas.is-horizontal ? 9.5px : 8.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if canvas.is-horizontal && canvas.r-h >= 58px && canvas.r-w >= 50px: Text {
+                        text: (root.remote-os-kind == 2
+                            ? root.remote-size-label
+                            : ((root.remote-os-kind == 1 ? "Mac · " : "Win · ") + root.remote-size-label));
+                        color: root.is-connected ? #14c280 : #ffffff78;
+                        font-size: 8.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            // Top-right subtle multi-monitor count badge (when user has >1 monitor)
+            if root.local-display-count > 1: Rectangle {
+                width: self.preferred-width;
+                x: parent.width - self.width - 8px;
+                y: 7px;
+                height: 20px;
+                border-radius: 10px;
+                background: #0000005c;
+                border-width: 1px;
+                border-color: #ffffff1f;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: "本机 " + root.local-display-count + " 屏";
+                        color: #ffffffbb;
+                        font-size: 9.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Bottom Floating HUD Row: Left Entry-Range Pill + Right Inspector Quick-Control Pill
+            HorizontalLayout {
+                x: 8px;
+                y: parent.height - 27px;
+                width: parent.width - 16px;
+                height: 23px;
+                alignment: space-between;
+                spacing: 8px;
+
+                // Bottom-Left Floating Entry-Range HUD Pill (matches DisplayCanvasView.entryRangeBadge)
+                Rectangle {
+                    height: 21px;
+                    y: 1px;
+                    border-radius: 10.5px;
+                    background: #00000078;
+                    border-width: 1px;
+                    border-color: #ffffff18;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 9px;
+                        spacing: 5px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            y: (parent.height - self.height) / 2;
+                            background: Theme.capture-emerald;
+                        }
+
+                        Text {
+                            text: root.entry-range-text;
+                            color: #ffffffcc;
+                            font-size: 10px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Bottom-Right Floating Quick-Control Inspector Pill (matches DisplayCanvasView.inspectorQuickPill)
+                Rectangle {
+                    height: 23px;
+                    border-radius: 11.5px;
+                    background: #00000094;
+                    border-width: 1px;
+                    border-color: #ffffff26;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 5px;
+                        alignment: center;
+
+                        // [手机 | Win | Mac] OS Pill Toggle
+                        Rectangle {
+                            height: 19px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9.5px;
+                            background: #ffffff14;
+
+                            HorizontalLayout {
+                                padding: 1px;
+                                spacing: 1px;
+                                CanvasMiniChip {
+                                    label: "手机";
+                                    selected: root.remote-os-kind == 2;
+                                    active-bg: Theme.capture-emerald;
+                                    clicked => { root.remote-os-changed(2); }
+                                }
+                                CanvasMiniChip {
+                                    label: "Win";
+                                    selected: root.remote-os-kind == 0;
+                                    active-bg: Theme.brand-cyan;
+                                    clicked => { root.remote-os-changed(0); }
+                                }
+                                CanvasMiniChip {
+                                    label: "Mac";
+                                    selected: root.remote-os-kind == 1;
+                                    active-bg: Theme.brand-sapphire;
+                                    clicked => { root.remote-os-changed(1); }
+                                }
+                            }
+                        }
+
+                        // Divider
+                        Rectangle {
+                            width: 1px;
+                            height: 11px;
+                            y: (parent.height - self.height) / 2;
+                            background: #ffffff28;
+                        }
+
+                        // Physical Scale Preset Selector: [iPhone | iPad] for Phone, [14" | 16" | 24" | 27"] for Win/Mac
+                        if root.remote-os-kind == 2: Rectangle {
+                            height: 19px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9.5px;
+                            background: #ffffff12;
+
+                            HorizontalLayout {
+                                padding: 1px;
+                                spacing: 1px;
+                                CanvasMiniChip {
+                                    label: "手机";
+                                    selected: root.remote-preset-index == 4;
+                                    active-bg: Theme.capture-emerald;
+                                    clicked => { root.remote-preset-changed(4); }
+                                }
+                                CanvasMiniChip {
+                                    label: "iPad";
+                                    selected: root.remote-preset-index == 5;
+                                    active-bg: Theme.capture-emerald;
+                                    clicked => { root.remote-preset-changed(5); }
+                                }
+                            }
+                        }
+
+                        if root.remote-os-kind != 2: Rectangle {
+                            height: 19px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 9.5px;
+                            background: #ffffff12;
+
+                            HorizontalLayout {
+                                padding: 1px;
+                                spacing: 1px;
+                                CanvasMiniChip {
+                                    label: "14\"";
+                                    selected: root.remote-preset-index == 0;
+                                    active-bg: Theme.brand-cyan;
+                                    clicked => { root.remote-preset-changed(0); }
+                                }
+                                CanvasMiniChip {
+                                    label: "16\"";
+                                    selected: root.remote-preset-index == 1;
+                                    active-bg: Theme.brand-cyan;
+                                    clicked => { root.remote-preset-changed(1); }
+                                }
+                                CanvasMiniChip {
+                                    label: "24\"";
+                                    selected: root.remote-preset-index == 2;
+                                    active-bg: Theme.brand-cyan;
+                                    clicked => { root.remote-preset-changed(2); }
+                                }
+                                CanvasMiniChip {
+                                    label: "27\"";
+                                    selected: root.remote-preset-index == 3;
+                                    active-bg: Theme.brand-cyan;
+                                    clicked => { root.remote-preset-changed(3); }
+                                }
+                            }
+                        }
+
+                        // Divider
+                        Rectangle {
+                            width: 1px;
+                            height: 11px;
+                            y: (parent.height - self.height) / 2;
+                            background: #ffffff28;
+                        }
+
+                        // [左 | 右 | 上 | 下] Quick Edge Snap
+                        HorizontalLayout {
+                            spacing: 2px;
+                            CanvasMiniChip {
+                                label: "左";
+                                chip-radius: 5px;
+                                selected: root.peer-edge-index == 0;
+                                clicked => { root.edge-changed(0); }
+                            }
+                            CanvasMiniChip {
+                                label: "右";
+                                chip-radius: 5px;
+                                selected: root.peer-edge-index == 1;
+                                clicked => { root.edge-changed(1); }
+                            }
+                            CanvasMiniChip {
+                                label: "上";
+                                chip-radius: 5px;
+                                selected: root.peer-edge-index == 2;
+                                clicked => { root.edge-changed(2); }
+                            }
+                            CanvasMiniChip {
+                                label: "下";
+                                chip-radius: 5px;
+                                selected: root.peer-edge-index == 3;
+                                clicked => { root.edge-changed(3); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
