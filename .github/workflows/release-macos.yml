@@ -114,8 +114,8 @@ jobs:
               "$SUMS_FILE" \
               --repo "$REPO" \
               --title "$TITLE" \
-              "${TARGET_ARGS[@]}" \
-              "${PRE_ARGS[@]}" \
+              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
+              ${PRE_ARGS[@]+"${PRE_ARGS[@]}"} \
               --generate-notes
           fi
 
