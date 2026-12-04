@@ -38,16 +38,33 @@ fi
 
 echo "==> Publishing GitHub Release ${TAG} to ${REPO}..."
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-    echo "    Release ${TAG} already exists; uploading/replacing assets..."
+    echo "    Release ${TAG} already exists; merging non-macOS SHA256SUMS entries and replacing macOS assets..."
+    EXISTING_SUMS_DIR="$(mktemp -d /tmp/btscreen-sums.XXXXXX)"
+    if gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir "$EXISTING_SUMS_DIR" --repo "$REPO" >/dev/null 2>&1 \
+       && [[ -f "$EXISTING_SUMS_DIR/SHA256SUMS.txt" ]]; then
+        MERGED_SUMS="$DIST_DIR/SHA256SUMS.merged.txt"
+        tr -d '\r' < "$EXISTING_SUMS_DIR/SHA256SUMS.txt" \
+            | grep -Ev 'btScreen-.*-macOS-Universal\.(dmg|pkg|zip)$' > "$MERGED_SUMS" || true
+        cat "$SUMS_FILE" >> "$MERGED_SUMS"
+        mv "$MERGED_SUMS" "$SUMS_FILE"
+    fi
+    rm -rf "$EXISTING_SUMS_DIR"
     gh release upload "$TAG" "$ZIP_FILE" "$DMG_FILE" "$PKG_FILE" "$SUMS_FILE" --clobber --repo "$REPO"
 else
+    PRE_ARGS=()
+    TITLE="btScreen ${TAG}"
+    if [[ "$VERSION" == *-* ]]; then
+        PRE_ARGS=(--prerelease)
+        TITLE="btScreen ${TAG} (Preview)"
+    fi
     gh release create "$TAG" \
         "$ZIP_FILE" \
         "$DMG_FILE" \
         "$PKG_FILE" \
         "$SUMS_FILE" \
         --repo "$REPO" \
-        --title "btScreen ${TAG}" \
+        --title "$TITLE" \
+        "${PRE_ARGS[@]}" \
         "${GH_NOTES_ARGS[@]}"
 fi
 
