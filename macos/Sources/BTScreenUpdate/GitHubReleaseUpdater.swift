@@ -1,4 +1,5 @@
 import AppKit
+import BTScreenCore
 import CryptoKit
 import Foundation
 
@@ -166,6 +167,18 @@ public struct GitHubReleaseUpdater: Sendable {
     public func checkForUpdates(
         repository: String = BTScreenBuildInfo.configuredGitHubRepository,
         currentVersionString: String = BTScreenBuildInfo.currentShortVersion,
+        channel: UpdateChannel
+    ) async throws -> UpdateCheckOutcome {
+        try await checkForUpdates(
+            repository: repository,
+            currentVersionString: currentVersionString,
+            includePrereleases: channel.includesPrereleases
+        )
+    }
+
+    public func checkForUpdates(
+        repository: String = BTScreenBuildInfo.configuredGitHubRepository,
+        currentVersionString: String = BTScreenBuildInfo.currentShortVersion,
         includePrereleases: Bool = false
     ) async throws -> UpdateCheckOutcome {
         let trimmedRepo = repository.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -186,16 +199,31 @@ public struct GitHubReleaseUpdater: Sendable {
             .filter { !$0.draft && (includePrereleases || !$0.prerelease) }
             .compactMap { rel -> (release: GitHubRelease, version: SemanticVersion)? in
                 guard let ver = rel.parsedVersion else { return nil }
+                if !includePrereleases && ver.isPrerelease {
+                    return nil
+                }
                 return (rel, ver)
             }
             .max { $0.version < $1.version }
 
         guard let best = eligible else {
-            return .upToDate(currentVersion: currentVersion, note: "仓库暂无已发布的正式版本")
+            let hasOnlyPrereleases = !includePrereleases && releases.contains(where: { !$0.draft })
+            let note: String
+            if hasOnlyPrereleases {
+                note = "暂无正式版，可切换「预览版 Pre」检查"
+            } else if includePrereleases {
+                note = "仓库暂无已发布的版本"
+            } else {
+                note = "仓库暂无已发布的正式版本"
+            }
+            return .upToDate(currentVersion: currentVersion, note: note)
         }
 
         guard best.version > currentVersion else {
-            return .upToDate(currentVersion: currentVersion, note: nil)
+            let note: String? = (!includePrereleases && best.version < currentVersion)
+                ? "最新正式版为 v\(best.version)"
+                : nil
+            return .upToDate(currentVersion: currentVersion, note: note)
         }
 
         let rel = best.release
@@ -214,7 +242,7 @@ public struct GitHubReleaseUpdater: Sendable {
             releaseNotes: notes.isEmpty ? "包含稳定性改进与体验优化。" : notes,
             htmlURL: rel.htmlURL,
             publishedAt: rel.publishedAt,
-            isPrerelease: rel.prerelease,
+            isPrerelease: rel.prerelease || best.version.isPrerelease,
             primaryAsset: rel.preferredInstallAsset(forArchitecture: architecture),
             checksumAsset: rel.checksumAsset
         )
@@ -260,7 +288,8 @@ public struct GitHubReleaseUpdater: Sendable {
             let listReq = Self.makeAPIRequest(url: listURL, currentVersion: currentVersion)
             let (data, http) = try await httpClient.data(for: listReq)
             guard http.statusCode == 200 else {
-                throw GitHubUpdateError.httpStatusError(statusCode: http.statusCode, detail: "")
+                let detail = http.statusCode == 404 ? "未找到仓库 \(repository)" : ""
+                throw GitHubUpdateError.httpStatusError(statusCode: http.statusCode, detail: detail)
             }
             do {
                 return try decoder.decode([GitHubRelease].self, from: data)

@@ -1,0 +1,131 @@
+name: Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.4.0 or 1.4.0-rc.2, without leading v)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as GitHub Pre-release (auto-enabled if version contains '-')"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-windows:
+    name: Build & Publish Windows x64 Installer (On-Demand)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW="${{ inputs.version }}"
+          VERSION="${RAW#v}"
+          VERSION="${VERSION#V}"
+          IS_PRE="false"
+          if [[ "$VERSION" == *-* ]] || [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            IS_PRE="true"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Windows release: version=${VERSION}, tag=v${VERSION}, prerelease=${IS_PRE}"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Inno Setup 6 already installed."
+          }
+
+      - name: Run Windows unit & protocol vector tests
+        run: cargo test --manifest-path windows/Cargo.toml
+
+      - name: Build Windows x64 Inno Setup installer
+        shell: pwsh
+        run: |
+          ./scripts/build_win_agent.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Publish Windows installer & merge SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          EXE_FILE="build/dist/btScreen-Setup-${VERSION}-windows-x64.exe"
+          WIN_SUMS="build/dist/SHA256SUMS-windows.txt"
+          SUMS_FILE="build/dist/SHA256SUMS.txt"
+
+          tr -d '\r' < "$WIN_SUMS" > "${WIN_SUMS}.lf"
+          mv "${WIN_SUMS}.lf" "$WIN_SUMS"
+
+          PRE_ARGS=()
+          TITLE="btScreen ${TAG}"
+          if [[ "$PRERELEASE" == "true" ]]; then
+            PRE_ARGS=(--prerelease)
+            TITLE="btScreen ${TAG} (Preview)"
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            mkdir -p build/existing_sums
+            if gh release download "$TAG" --pattern "SHA256SUMS.txt" --dir build/existing_sums --repo "$REPO" >/dev/null 2>&1 \
+               && [[ -f build/existing_sums/SHA256SUMS.txt ]]; then
+              tr -d '\r' < build/existing_sums/SHA256SUMS.txt \
+                | grep -Ev 'btScreen-Setup-.*-windows-.*\.exe$' > "$SUMS_FILE" || true
+              cat "$WIN_SUMS" >> "$SUMS_FILE"
+            else
+              cp "$WIN_SUMS" "$SUMS_FILE"
+            fi
+            gh release upload "$TAG" "$EXE_FILE" "$SUMS_FILE" --clobber --repo "$REPO"
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --prerelease --title "$TITLE" --repo "$REPO"
+            fi
+          else
+            cp "$WIN_SUMS" "$SUMS_FILE"
+            TARGET_ARGS=()
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              TARGET_ARGS=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "$TAG" \
+              "$EXE_FILE" \
+              "$SUMS_FILE" \
+              --repo "$REPO" \
+              --title "$TITLE" \
+              "${TARGET_ARGS[@]}" \
+              "${PRE_ARGS[@]}" \
+              --generate-notes
+          fi
+
+          echo "==> Published Windows release ${TAG} (SHA256SUMS.txt):"
+          cat "$SUMS_FILE"

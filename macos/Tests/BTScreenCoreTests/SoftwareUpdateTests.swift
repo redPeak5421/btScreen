@@ -246,6 +246,203 @@ struct SoftwareUpdateTests {
         }
     }
 
+    @Test("UpdateChannel separates Release vs Pre-release tracks and supports RC-to-stable graduation")
+    func updateChannelSelectionAndRouting() async throws {
+        // 1. Settings round-trip and backward compatibility with `includePrereleaseUpdates`
+        var settings = BTScreenSettings.default
+        #expect(settings.updateChannel == .release)
+        #expect(settings.includePrereleaseUpdates == false)
+
+        settings.updateChannel = .prerelease
+        #expect(settings.includePrereleaseUpdates == true)
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(BTScreenSettings.self, from: encoded)
+        #expect(decoded.updateChannel == .prerelease)
+        #expect(decoded.includePrereleaseUpdates == true)
+
+        // 2. Repo with both stable v1.3.4 and prerelease v1.4.0-rc.1 (plus Windows .exe)
+        let mockHTTP = MockUpdateHTTPClient()
+        let repo = "redPeak5421/btScreen"
+        let stableJSON = """
+        {
+          "tag_name": "v1.3.4",
+          "name": "btScreen v1.3.4",
+          "body": "Stable 1.3.4",
+          "html_url": "https://github.com/redPeak5421/btScreen/releases/tag/v1.3.4",
+          "draft": false,
+          "prerelease": false,
+          "published_at": "2026-12-01T10:00:00Z",
+          "assets": [
+            {
+              "id": 10,
+              "name": "btScreen-1.3.4-macOS-Universal.zip",
+              "content_type": "application/zip",
+              "size": 4194304,
+              "browser_download_url": "https://github.com/redPeak5421/btScreen/releases/download/v1.3.4/btScreen-1.3.4-macOS-Universal.zip"
+            }
+          ]
+        }
+        """
+        let listWithRCJSON = """
+        [
+          {
+            "tag_name": "v1.4.0-rc.1",
+            "name": "btScreen v1.4.0-rc.1 (Preview)",
+            "body": "Preview release with Windows support",
+            "html_url": "https://github.com/redPeak5421/btScreen/releases/tag/v1.4.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "published_at": "2026-12-04T02:00:00Z",
+            "assets": [
+              {
+                "id": 20,
+                "name": "btScreen-Setup-1.4.0-rc.1-windows-x64.exe",
+                "content_type": "application/octet-stream",
+                "size": 6669179,
+                "browser_download_url": "https://github.com/redPeak5421/btScreen/releases/download/v1.4.0-rc.1/btScreen-Setup-1.4.0-rc.1-windows-x64.exe"
+              },
+              {
+                "id": 21,
+                "name": "btScreen-1.4.0-rc.1-macOS-Universal.zip",
+                "content_type": "application/zip",
+                "size": 5022393,
+                "browser_download_url": "https://github.com/redPeak5421/btScreen/releases/download/v1.4.0-rc.1/btScreen-1.4.0-rc.1-macOS-Universal.zip"
+              }
+            ]
+          },
+          \(stableJSON)
+        ]
+        """
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(repo)/releases/latest", json: stableJSON)
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(repo)/releases?per_page=15", json: listWithRCJSON)
+
+        let updater = GitHubReleaseUpdater(httpClient: mockHTTP, architecture: "arm64")
+
+        // On Release channel from 1.3.4 -> up to date (ignores v1.4.0-rc.1)
+        let releaseFrom134 = try await updater.checkForUpdates(
+            repository: repo,
+            currentVersionString: "1.3.4",
+            channel: .release
+        )
+        #expect(releaseFrom134 == .upToDate(currentVersion: SemanticVersion(major: 1, minor: 3, patch: 4), note: nil))
+
+        // On Pre-release channel from 1.3.4 -> finds v1.4.0-rc.1 and picks macOS .zip
+        let preFrom134 = try await updater.checkForUpdates(
+            repository: repo,
+            currentVersionString: "1.3.4",
+            channel: .prerelease
+        )
+        guard case .updateAvailable(let preCandidate) = preFrom134 else {
+            Issue.record("Expected v1.4.0-rc.1 update on .prerelease channel, got \(preFrom134)")
+            return
+        }
+        #expect(preCandidate.tagName == "v1.4.0-rc.1")
+        #expect(preCandidate.isPrerelease == true)
+        #expect(preCandidate.primaryAsset?.name == "btScreen-1.4.0-rc.1-macOS-Universal.zip")
+
+        // On Release channel while running 1.4.0-rc.1 -> upToDate with note mentioning latest stable v1.3.4
+        let releaseFromRC = try await updater.checkForUpdates(
+            repository: repo,
+            currentVersionString: "1.4.0-rc.1",
+            channel: .release
+        )
+        if case .upToDate(let cur, let note) = releaseFromRC {
+            #expect(cur.description == "1.4.0-rc.1")
+            #expect(note == "最新正式版为 v1.3.4")
+        } else {
+            Issue.record("Expected .upToDate with stable note when running 1.4.0-rc.1 on .release channel")
+        }
+
+        // On Pre-release channel while running 1.4.0-rc.1 -> upToDate (nil note)
+        let preFromRC = try await updater.checkForUpdates(
+            repository: repo,
+            currentVersionString: "1.4.0-rc.1",
+            channel: .prerelease
+        )
+        #expect(preFromRC == .upToDate(currentVersion: try #require(SemanticVersion(parsing: "1.4.0-rc.1")), note: nil))
+
+        // 3. Graduation: once stable v1.4.0 publishes, Pre-release channel users on 1.4.0-rc.1 upgrade smoothly to 1.4.0
+        let graduatedListJSON = """
+        [
+          {
+            "tag_name": "v1.4.0",
+            "name": "btScreen v1.4.0",
+            "body": "Final 1.4.0",
+            "html_url": "https://github.com/redPeak5421/btScreen/releases/tag/v1.4.0",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-05T10:00:00Z",
+            "assets": []
+          },
+          {
+            "tag_name": "v1.4.0-rc.1",
+            "name": "btScreen v1.4.0-rc.1",
+            "body": "RC 1",
+            "html_url": "https://github.com/redPeak5421/btScreen/releases/tag/v1.4.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "published_at": "2026-12-04T02:00:00Z",
+            "assets": []
+          }
+        ]
+        """
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(repo)/releases?per_page=15", json: graduatedListJSON)
+        let graduateOutcome = try await updater.checkForUpdates(
+            repository: repo,
+            currentVersionString: "1.4.0-rc.1",
+            channel: .prerelease
+        )
+        guard case .updateAvailable(let finalCandidate) = graduateOutcome else {
+            Issue.record("Expected RC user on .prerelease channel to graduate to v1.4.0, got \(graduateOutcome)")
+            return
+        }
+        #expect(finalCandidate.version == SemanticVersion(major: 1, minor: 4, patch: 0))
+        #expect(finalCandidate.isPrerelease == false)
+
+        // 4. Repo with ONLY pre-releases (/releases/latest -> 404, /releases?per_page=5 -> [rc.1])
+        let preOnlyRepo = "redPeak5421/preOnlyRepo"
+        let preOnlyList = """
+        [
+          {
+            "tag_name": "v0.9.0-rc.1",
+            "name": "v0.9.0-rc.1",
+            "body": "Preview only",
+            "html_url": "https://github.com/redPeak5421/preOnlyRepo/releases/tag/v0.9.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "published_at": "2026-12-04T02:00:00Z",
+            "assets": []
+          }
+        ]
+        """
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(preOnlyRepo)/releases/latest", statusCode: 404, json: "{\"message\":\"Not Found\"}")
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(preOnlyRepo)/releases?per_page=5", json: preOnlyList)
+        mockHTTP.registerJSON(url: "https://api.github.com/repos/\(preOnlyRepo)/releases?per_page=15", json: preOnlyList)
+
+        let preOnlyReleaseCheck = try await updater.checkForUpdates(
+            repository: preOnlyRepo,
+            currentVersionString: "0.8.0",
+            channel: .release
+        )
+        if case .upToDate(_, let note) = preOnlyReleaseCheck {
+            #expect(note?.contains("Pre") == true)
+        } else {
+            Issue.record("Expected .upToDate hint on .release channel for prerelease-only repo, got \(preOnlyReleaseCheck)")
+        }
+
+        let preOnlyPreviewCheck = try await updater.checkForUpdates(
+            repository: preOnlyRepo,
+            currentVersionString: "0.8.0",
+            channel: .prerelease
+        )
+        guard case .updateAvailable(let previewOnlyCandidate) = preOnlyPreviewCheck else {
+            Issue.record("Expected v0.9.0-rc.1 on .prerelease channel, got \(preOnlyPreviewCheck)")
+            return
+        }
+        #expect(previewOnlyCandidate.tagName == "v0.9.0-rc.1")
+        #expect(previewOnlyCandidate.isPrerelease == true)
+    }
+
     // MARK: - 5. End-to-End Download, SHA-256 Verification, Bundle Codesign & Atomic Swap Script
 
     @Test("GitHubReleaseUpdater verifies SHA-256 & ad-hoc codesign, rejects tampered hash, and executes atomic swap")

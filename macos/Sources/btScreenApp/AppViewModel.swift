@@ -1658,12 +1658,12 @@ public final class AppViewModel: ObservableObject {
 
         let repo = githubRepositorySlug
         let currentVersion = BTScreenBuildInfo.currentShortVersion
-        let includePre = settings.includePrereleaseUpdates
+        let channel = settings.updateChannel
         let updater = self.releaseUpdater
 
         if userInitiated {
             updateStatus = .checking
-            appendLog(.update, "正在检查 GitHub Releases 最新版本（\(repo)）…")
+            appendLog(.update, "正在检查更新（\(channel.displayName)，\(repo)）…")
         }
 
         updateTask = Task { @MainActor [weak self] in
@@ -1671,7 +1671,7 @@ public final class AppViewModel: ObservableObject {
                 let outcome = try await updater.checkForUpdates(
                     repository: repo,
                     currentVersionString: currentVersion,
-                    includePrereleases: includePre
+                    channel: channel
                 )
                 guard let self, !Task.isCancelled else { return }
                 let now = Date()
@@ -1681,8 +1681,9 @@ public final class AppViewModel: ObservableObject {
                 case .upToDate(let curVer, let note):
                     if userInitiated {
                         self.updateStatus = .upToDate(currentVersion: curVer.description, checkedAt: now, note: note)
-                        self.lastStatusMessage = "当前 btScreen v\(curVer.description) 已是最新版本"
-                        self.appendLog(.update, "检查完成：当前已是最新版本 v\(curVer.description)")
+                        let noteSuffix = note.map { "（\($0)）" } ?? ""
+                        self.lastStatusMessage = "当前 btScreen v\(curVer.description) 已是\(channel.shortTitle)最新\(noteSuffix)"
+                        self.appendLog(.update, "检查完成（\(channel.shortTitle)）：当前已是最新版本 v\(curVer.description)\(noteSuffix)")
                     } else if case .checking = self.updateStatus {
                         self.updateStatus = .upToDate(currentVersion: curVer.description, checkedAt: now, note: note)
                     }
@@ -1692,8 +1693,9 @@ public final class AppViewModel: ObservableObject {
                         return
                     }
                     self.updateStatus = .updateAvailable(candidate)
-                    self.lastStatusMessage = "发现新版本 btScreen v\(candidate.version.description)，可在「版本与更新」一键升级"
-                    self.appendLog(.update, "发现新版本：\(candidate.tagName)（\(candidate.title)）")
+                    let kindLabel = candidate.isPrerelease ? "预览版" : "新版本"
+                    self.lastStatusMessage = "发现\(kindLabel) btScreen v\(candidate.version.description)，可在「设置」一键升级"
+                    self.appendLog(.update, "发现\(kindLabel)：\(candidate.tagName)（\(candidate.title)）")
                 }
             } catch is CancellationError {
                 return
@@ -3123,6 +3125,16 @@ public final class AppViewModel: ObservableObject {
         if oldSelection != newSelection {
             activeTransport.updateTargetSelection(newSelection)
             lanTransport.updateTargetSelection(newSelection)
+        }
+
+        if old.updateChannel != new.updateChannel {
+            appendLog(.update, "更新途径已切换为：\(new.updateChannel.displayName)")
+            switch updateStatus {
+            case .upToDate, .updateAvailable, .failed:
+                updateStatus = .idle
+            case .idle, .checking, .downloading, .verifying, .readyToInstall, .installing:
+                break
+            }
         }
 
         if old.showFloatingHUD != new.showFloatingHUD

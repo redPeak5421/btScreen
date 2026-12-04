@@ -254,16 +254,16 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             type: LANWireProtocolConstants.bonjourServiceType
         )
 
-        queue.async { [weak self] in
+        queue.async { [weak self, createdListener] in
             guard let self else { return }
             self.listener?.stateUpdateHandler = nil
             self.listener?.newConnectionHandler = nil
             self.listener?.cancel()
 
             self.listener = createdListener
-            createdListener.stateUpdateHandler = { [weak self, weak createdListener] newState in
-                guard let self, let createdListener, self.listener === createdListener else { return }
-                self.handleListenerStateChange(newState, listener: createdListener)
+            createdListener.stateUpdateHandler = { [weak self, weak listenerRef = createdListener] newState in
+                guard let self, let listenerRef, self.listener === listenerRef else { return }
+                self.handleListenerStateChange(newState, listener: listenerRef)
             }
             createdListener.newConnectionHandler = { [weak self] connection in
                 self?.handleIncomingConnection(connection)

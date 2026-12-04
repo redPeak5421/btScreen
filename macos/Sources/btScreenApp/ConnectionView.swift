@@ -12,6 +12,7 @@ public struct ConnectionView: View {
     @State private var animateOrb = false
     @State private var isHeroDropTargeted = false
     @State private var didCopyPairingCode = false
+    @State private var showWindowsPairingPopover = false
 
     public init(
         viewModel: AppViewModel,
@@ -29,17 +30,21 @@ public struct ConnectionView: View {
         AdaptivePageContainer {
             VStack(alignment: .leading, spacing: BTScreenTheme.sectionSpacing) {
                 PageHeaderView(title: "设备连接") {
-                    if viewModel.connectionState.isConnected {
-                        Button {
-                            viewModel.advertiseForAdditionalDevice()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "plus.circle")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(viewModel.isBLEAdvertisingInBackground ? "等待新手机接入…" : "连接第 2 台手机")
+                    HStack(spacing: 7) {
+                        windowsLANHeaderButton
+
+                        if viewModel.connectionState.isConnected {
+                            Button {
+                                viewModel.advertiseForAdditionalDevice()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus.circle")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(viewModel.isBLEAdvertisingInBackground ? "等待新手机接入…" : "连接第 2 台手机")
+                                }
                             }
+                            .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
                         }
-                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
                     }
                 }
 
@@ -68,8 +73,6 @@ public struct ConnectionView: View {
                         viewModel.refreshLiveMacCursorIfVisible()
                     }
                 )
-
-                windowsLANPairingCard
 
                 if !viewModel.deviceListEntries.isEmpty {
                     deviceListCard
@@ -244,7 +247,7 @@ public struct ConnectionView: View {
         .frame(width: 52, height: 52)
     }
 
-    // MARK: - Compact Windows LAN Companion Pairing Card
+    // MARK: - Windows LAN Companion Header Button & Popover
 
     private var formattedPairingCode: String {
         let raw = viewModel.windowsPairingCode
@@ -253,101 +256,125 @@ public struct ConnectionView: View {
         return "\(raw[..<idx]) \(raw[idx...])"
     }
 
-    private var windowsLANPairingCard: some View {
+    private var windowsLANHeaderButton: some View {
         let lanCount = viewModel.connectedLANPeersCount
         let isWindowsConnected = lanCount > 0
+        let isServerEnabled = viewModel.settings.enableWindowsLANServer
 
-        return HStack(spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill((isWindowsConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan).opacity(0.14))
-                    .frame(width: 34, height: 34)
-                Image(systemName: isWindowsConnected ? "desktopcomputer" : "laptopcomputer.and.iphone")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(isWindowsConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan)
-            }
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 6) {
-                    Text("Windows 局域网助手配对")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if isWindowsConnected {
-                        StatusBadgePill(
-                            text: "已连接 \(lanCount) 台 Windows",
-                            color: BTScreenTheme.captureEmerald,
-                            icon: "checkmark.circle.fill"
-                        )
-                    } else {
-                        StatusBadgePill(
-                            text: "端口 \(viewModel.windowsLANPortDisplay)",
-                            color: BTScreenTheme.brandCyan,
-                            icon: "wifi"
-                        )
-                    }
+        return Button {
+            showWindowsPairingPopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                if isWindowsConnected {
+                    Circle()
+                        .fill(BTScreenTheme.captureEmerald)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("Windows 已连 (\(lanCount))")
+                } else {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isServerEnabled ? BTScreenTheme.brandCyan : .secondary)
+                    Text(isServerEnabled ? "连接 Windows" : "Windows（已关）")
                 }
-
-                Text("在 Windows 运行 btScreen-WinAgent.exe 输入右侧配对码（端口 \(viewModel.windowsLANPortDisplay) · 1–2ms 双向互控）")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 7) {
-                Button {
-                    let code = viewModel.windowsPairingCode
-                    guard !code.isEmpty else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    didCopyPairingCode = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        didCopyPairingCode = false
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(didCopyPairingCode ? "已复制" : formattedPairingCode)
-                            .font(.system(size: 13.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(didCopyPairingCode ? BTScreenTheme.captureEmerald : .primary)
-                            .monospacedDigit()
-                        Image(systemName: didCopyPairingCode ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(didCopyPairingCode ? BTScreenTheme.captureEmerald : .secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: BTScreenTheme.compactButtonHeight)
-                    .background {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.055))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help("点击复制 6 位 Windows 局域网配对码")
-
-                Button {
-                    viewModel.regenerateWindowsPairingCode()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("刷新配对码")
-                    }
-                }
-                .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
             }
         }
-        .glassCard(
-            padding: 11,
-            highlighted: isWindowsConnected,
-            accentColor: BTScreenTheme.captureEmerald
-        )
+        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+        .popover(isPresented: $showWindowsPairingPopover, arrowEdge: .bottom) {
+            windowsLANPairingPopover
+        }
+    }
+
+    private var windowsLANPairingPopover: some View {
+        let lanCount = viewModel.connectedLANPeersCount
+        let isWindowsConnected = lanCount > 0
+        let isServerEnabled = viewModel.settings.enableWindowsLANServer
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isWindowsConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan)
+
+                Text("Windows 局域网配对")
+                    .font(.system(size: 13.5, weight: .bold))
+
+                Spacer(minLength: 6)
+
+                Toggle("", isOn: $viewModel.settings.enableWindowsLANServer)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+
+            if isServerEnabled {
+                Text("在 Windows 运行 btScreen-WinAgent.exe，连接端口 \(viewModel.windowsLANPortDisplay) 并输入下方 6 位配对码（支持 1–2ms 双向互控与剪贴板/文件直传）：")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        let code = viewModel.windowsPairingCode
+                        guard !code.isEmpty else { return }
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                        didCopyPairingCode = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            didCopyPairingCode = false
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(didCopyPairingCode ? "已复制配对码" : formattedPairingCode)
+                                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                .foregroundStyle(didCopyPairingCode ? BTScreenTheme.captureEmerald : .primary)
+                                .monospacedDigit()
+                            Image(systemName: didCopyPairingCode ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(didCopyPairingCode ? BTScreenTheme.captureEmerald : .secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击复制 6 位 Windows 局域网配对码")
+
+                    Button {
+                        viewModel.regenerateWindowsPairingCode()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("刷新")
+                        }
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                }
+
+                HStack(spacing: 6) {
+                    StatusBadgePill(
+                        text: isWindowsConnected ? "已连接 \(lanCount) 台 Windows" : "监听端口 \(viewModel.windowsLANPortDisplay)",
+                        color: isWindowsConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan,
+                        icon: isWindowsConnected ? "checkmark.circle.fill" : "wifi"
+                    )
+                    Spacer()
+                }
+            } else {
+                Text("局域网助手监听已关闭。若仅控制 iPhone，保持关闭即可；需要使用 Windows 局域网双向互控时请打开右上角开关。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     // MARK: - Device List Card

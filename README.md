@@ -79,7 +79,7 @@ btScreen/
 │   ├── wire_v1.md              # Wire Protocol v1 二进制帧与 X25519+ChaCha20-Poly1305 握手规范
 │   └── test_vectors.json       # Swift 与 Rust 共同通过的确定性加密/帧/扫描码黄金测试向量
 ├── scripts/                    # macOS & Windows 构建、打包与发布脚本
-├── .github/workflows/          # ci.yml（macOS + Windows 双端测试）& release.yml（矩阵联合发布）
+├── .github/workflows/          # ci.yml（双端测试）、release-macos.yml（自动发布 macOS）、release-windows.yml（按需发布 Windows）
 └── docs/                       # 架构设计与技术方案文档
 ```
 
@@ -111,8 +111,9 @@ cargo test --manifest-path windows/Cargo.toml
 .\scripts\build_win_agent.ps1
 ```
 
-### 联合发布（GitHub Actions）
-推送形如 `v1.4.0`（正式版）或 `v1.4.0-rc.1`（自动标记为 GitHub Pre-release 预览版）的版本标签（或手动触发 `.github/workflows/release.yml`）即可自动矩阵编译 macOS Universal 安装包与 Windows x64 标准安装程序，合并统一 `SHA256SUMS.txt` 并发布至 GitHub Releases。
+### 分平台发布（GitHub Actions）
+- **macOS 自动发布**（`.github/workflows/release-macos.yml`）：推送形如 `v1.4.0`（正式版）或 `v1.4.0-rc.2`（自动标记为 GitHub Pre-release 预览版）的版本标签，或手动 `workflow_dispatch`，自动编译并发布 macOS Universal（`.dmg` / `.pkg` / `.zip`），并自动保留/合并同版本已有的非 macOS `SHA256SUMS.txt` 校验行。
+- **Windows 按需发布**（`.github/workflows/release-windows.yml`）：仅通过 GitHub Actions 手动 `workflow_dispatch` 按需触发，不随每次打 tag 重复打包；发布时可将 Windows x64 安装程序（`btScreen-Setup-<ver>-windows-x64.exe`）直接追加合并到同名 Release 及 `SHA256SUMS.txt`。
 
 ---
 
