@@ -12,8 +12,8 @@ component CanvasMiniChip inherits Rectangle {
     background: selected ? active-bg : (touch.has-hover ? #ffffff1e : transparent);
 
     HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
+        padding-left: 7px;
+        padding-right: 7px;
         alignment: center;
 
         Text {
@@ -31,7 +31,7 @@ component CanvasMiniChip inherits Rectangle {
     }
 }
 
-// 1:1 recreation of macos/Sources/btScreenApp/DisplayCanvasView.swift in Slint
+// Multi-screen display canvas with automatic OS silhouette & proportion matching
 export component DisplayCanvasCard inherits GlassCard {
     in property <bool> is-connected: false;
     in property <bool> is-capturing: false;
@@ -47,11 +47,12 @@ export component DisplayCanvasCard inherits GlassCard {
     in property <float> local-cursor-u: 0.72;
     in property <float> local-cursor-v: 0.48;
 
-    // Docked remote peer display
-    in property <string> remote-peer-name: "待连接对端";
-    in property <int> remote-os-kind: 0;      // 0=Windows, 1=macOS, 2=iOS/Phone
-    in property <int> remote-preset-index: 1; // 0=14", 1=16", 2=24", 3=27", 4=iPhone, 5=iPad
-    in property <string> remote-size-label: "16\"";
+    // Automatically matched remote peer display
+    // remote-os-kind: 0=Placeholder, 1=Windows, 2=macOS, 3=iOS, 4=Android
+    in property <string> remote-peer-name: "待连接设备";
+    in property <int> remote-os-kind: 0;
+    in property <bool> remote-is-tablet: false;
+    in property <string> remote-model-label: "连接后自动匹配";
     in property <length> remote-tile-w: 132px;
     in property <length> remote-tile-h: 82px;
     in-out property <int> peer-edge-index: 1;       // 0=left, 1=right, 2=top, 3=bottom
@@ -59,8 +60,6 @@ export component DisplayCanvasCard inherits GlassCard {
     in property <string> entry-range-text: "真实比例 · 右侧 14%–86% 区域滑入";
 
     callback edge-changed(int);
-    callback remote-os-changed(int);
-    callback remote-preset-changed(int);
     callback edge-transition-toggled(bool);
     callback canvas-drag-to(length, length, length, length);
 
@@ -70,14 +69,14 @@ export component DisplayCanvasCard inherits GlassCard {
         padding: 13px;
         spacing: 9px;
 
-        // Card Header matching DisplayCanvasView.swift SectionHeaderView
         SectionHeader {
             title: "屏幕位置排列";
-            subtitle: "按真实 EDID 尺寸比例显示 · 拖动对端设备对齐边缘，滑过绿线进入";
+            subtitle: "自动识别对端系统与尺寸比例 · 拖动对齐边缘，滑过绿线进入";
             icon-commands: "M2 5h13v10H2z M15 9h7v8h-7z M6 19h5 M17 20h3";
             icon-accent: Theme.brand-sapphire;
 
             if root.is-capturing: StatusBadgePill {
+                y: (parent.height - self.height) / 2;
                 text: "控制中";
                 accent: Theme.capture-emerald;
             }
@@ -261,7 +260,7 @@ export component DisplayCanvasCard inherits GlassCard {
                     }
                 }
 
-                // 25% / 50% / 75% Edge Ruler Ticks (just like macOS DisplayCanvasView)
+                // 25% / 50% / 75% Edge Ruler Ticks
                 Path {
                     width: parent.width;
                     height: parent.height;
@@ -335,72 +334,55 @@ export component DisplayCanvasCard inherits GlassCard {
                 }
             }
 
-            // Docked Remote Peer Tile (Draggable, Hardware Bezel Silhouette)
+            // Docked Remote Peer Tile (Draggable, Automatic 5-Platform Silhouette)
+            // 0=Placeholder, 1=Windows, 2=macOS, 3=iOS, 4=Android
             Rectangle {
                 x: canvas.remote-x;
                 y: canvas.remote-y;
                 width: canvas.r-w;
                 height: canvas.r-h;
-                border-radius: root.remote-os-kind == 1 ? 8px : 6px;
+                border-radius: root.remote-os-kind == 3
+                    ? (root.remote-is-tablet ? 9px : 11px)
+                    : (root.remote-os-kind == 4
+                        ? (root.remote-is-tablet ? 8px : 10px)
+                        : (root.remote-os-kind == 1 ? 6px : 8px));
                 background: root.is-capturing
                     ? @linear-gradient(180deg, #14c28052 0%, #161e2e 100%)
                     : (root.is-connected
-                        ? @linear-gradient(180deg, #0db8eb3d 0%, #161e2e 100%)
-                        : @linear-gradient(180deg, #ffffff12 0%, #141a26 100%));
+                        ? @linear-gradient(180deg, #2470f53c 0%, #161e2e 100%)
+                        : (root.remote-os-kind == 0
+                            ? @linear-gradient(180deg, #ffffff0e 0%, #141a26 100%)
+                            : @linear-gradient(180deg, #ffffff18 0%, #151c2a 100%)));
                 border-width: (root.is-capturing || canvas.is-dragging-remote || root.is-connected) ? 1.5px : 1px;
                 border-color: root.is-capturing
                     ? Theme.capture-emerald
                     : (canvas.is-dragging-remote
                         ? Theme.brand-cyan
-                        : (root.is-connected ? #14c280e0 : #ffffff45));
+                        : (root.is-connected
+                            ? #14c280e0
+                            : (root.remote-os-kind == 0 ? #ffffff36 : #ffffff4d)));
                 drop-shadow-blur: (root.is-capturing || canvas.is-dragging-remote) ? 10px : 4px;
                 drop-shadow-color: root.is-capturing
                     ? #14c28070
                     : (canvas.is-dragging-remote ? #0db8eb66 : #00000044);
                 clip: true;
 
-                // iOS / Phone Dynamic Island & home indicator silhouette
-                if root.remote-os-kind == 2: Rectangle {
-                    width: min(parent.width * 0.36, 16px);
-                    height: 3px;
-                    border-radius: 1.5px;
-                    x: (parent.width - self.width) / 2;
-                    y: 4px;
-                    background: #ffffff44;
-                }
-                if root.remote-os-kind == 2: Rectangle {
-                    width: min(parent.width * 0.38, 18px);
-                    height: 2px;
-                    border-radius: 1px;
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height - 5px;
-                    background: #ffffff38;
-                }
-
-                // macOS top Menu Bar + bottom Dock silhouette
-                if root.remote-os-kind == 1: Rectangle {
+                // 0 = Placeholder soft frosted top highlight
+                if root.remote-os-kind == 0: Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
-                    height: 5px;
-                    background: #ffffff20;
-                }
-                if root.remote-os-kind == 1: Rectangle {
-                    width: min(parent.width * 0.28, 30px);
-                    height: 3px;
-                    border-radius: 1.5px;
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height - 6px;
-                    background: #ffffff38;
+                    height: 1.5px;
+                    background: #ffffff18;
                 }
 
-                // Windows bottom centered taskbar silhouette
-                if root.remote-os-kind == 0: Rectangle {
+                // 1 = Windows 11 centered taskbar silhouette
+                if root.remote-os-kind == 1: Rectangle {
                     x: 0px;
                     y: parent.height - 5px;
                     width: parent.width;
                     height: 5px;
-                    background: #ffffff14;
+                    background: #ffffff16;
 
                     Rectangle {
                         width: min(parent.width * 0.30, 26px);
@@ -408,8 +390,69 @@ export component DisplayCanvasCard inherits GlassCard {
                         border-radius: 1px;
                         x: (parent.width - self.width) / 2;
                         y: 1.5px;
-                        background: #ffffff44;
+                        background: #ffffff4c;
                     }
+                }
+
+                // 2 = macOS top Menu Bar + bottom Dock silhouette
+                if root.remote-os-kind == 2: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 5px;
+                    background: #ffffff22;
+                }
+                if root.remote-os-kind == 2: Rectangle {
+                    width: min(parent.width * 0.28, 30px);
+                    height: 3px;
+                    border-radius: 1.5px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 6px;
+                    background: #ffffff40;
+                }
+
+                // 3 = iOS (iPhone Dynamic Island + home indicator, or iPad rounded frame + home bar)
+                if root.remote-os-kind == 3 && !root.remote-is-tablet: Rectangle {
+                    width: min(parent.width * 0.38, 17px);
+                    height: 3.5px;
+                    border-radius: 1.75px;
+                    x: (parent.width - self.width) / 2;
+                    y: 4px;
+                    background: #ffffff4a;
+                }
+                if root.remote-os-kind == 3: Rectangle {
+                    width: root.remote-is-tablet ? min(parent.width * 0.34, 28px) : min(parent.width * 0.38, 18px);
+                    height: 2px;
+                    border-radius: 1px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 5px;
+                    background: #ffffff42;
+                }
+
+                // 4 = Android (phone tiny 4px top punch-hole camera dot + bottom gesture bar, or tablet bezel)
+                if root.remote-os-kind == 4 && !root.remote-is-tablet: Rectangle {
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 2px;
+                    x: (parent.width - self.width) / 2;
+                    y: 4px;
+                    background: #ffffff52;
+                }
+                if root.remote-os-kind == 4 && root.remote-is-tablet: Rectangle {
+                    width: 3px;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    x: (parent.width - self.width) / 2;
+                    y: 4px;
+                    background: #ffffff40;
+                }
+                if root.remote-os-kind == 4: Rectangle {
+                    width: root.remote-is-tablet ? min(parent.width * 0.32, 26px) : min(parent.width * 0.34, 18px);
+                    height: 2px;
+                    border-radius: 1px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 5px;
+                    background: #ffffff40;
                 }
 
                 VerticalLayout {
@@ -422,19 +465,25 @@ export component DisplayCanvasCard inherits GlassCard {
                         alignment: center;
 
                         VectorIcon {
-                            width: canvas.is-horizontal ? 13px : 11px;
-                            height: canvas.is-horizontal ? 13px : 11px;
+                            width: canvas.is-horizontal ? 14px : 11px;
+                            height: canvas.is-horizontal ? 14px : 11px;
                             y: (parent.height - self.height) / 2;
-                            commands: root.remote-os-kind == 2
-                                ? "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h.01"
+                            commands: root.remote-os-kind == 0
+                                ? "M2 5h12v9H2z M8 14v4 M5 18h6 M16 7h6v11h-6z M19 15h.01"
                                 : (root.remote-os-kind == 1
-                                    ? "M4 5h16v10H4z M2 18h20"
-                                    : "M3 4h18v12H3z M8 20h8 M12 16v4");
-                            icon-color: root.is-connected ? Theme.capture-emerald : #ffffff99;
-                            icon-stroke-width: 1.9px;
+                                    ? "M3 4h18v12H3z M8 20h8 M12 16v4"
+                                    : (root.remote-os-kind == 2
+                                        ? "M4 5h16v10H4z M2 18h20"
+                                        : (root.remote-is-tablet
+                                            ? "M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M12 17h.01"
+                                            : "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h.01")));
+                            icon-color: root.is-connected
+                                ? Theme.capture-emerald
+                                : (root.remote-os-kind == 0 ? #ffffff78 : #ffffffa8);
+                            icon-stroke-width: 1.85px;
                         }
 
-                        Rectangle {
+                        if root.is-connected || root.remote-os-kind != 0: Rectangle {
                             width: 5px;
                             height: 5px;
                             border-radius: 2.5px;
@@ -443,23 +492,24 @@ export component DisplayCanvasCard inherits GlassCard {
                         }
                     }
 
-                    if canvas.r-w >= 54px: Text {
+                    if canvas.r-w >= 46px: Text {
                         text: root.remote-peer-name;
-                        color: root.is-connected ? #ffffff : #ffffffcc;
+                        color: root.is-connected
+                            ? #ffffff
+                            : (root.remote-os-kind == 0 ? #ffffffb8 : #ffffffd8);
                         font-size: canvas.is-horizontal ? 9.5px : 8.5px;
                         font-weight: 700;
                         horizontal-alignment: center;
                         overflow: elide;
                     }
 
-                    if canvas.is-horizontal && canvas.r-h >= 58px && canvas.r-w >= 50px: Text {
-                        text: (root.remote-os-kind == 2
-                            ? root.remote-size-label
-                            : ((root.remote-os-kind == 1 ? "Mac · " : "Win · ") + root.remote-size-label));
+                    if canvas.is-horizontal && canvas.r-h >= 54px && canvas.r-w >= 48px: Text {
+                        text: root.remote-model-label;
                         color: root.is-connected ? #14c280 : #ffffff78;
                         font-size: 8.5px;
                         font-weight: 600;
                         horizontal-alignment: center;
+                        overflow: elide;
                     }
                 }
             }
@@ -488,7 +538,7 @@ export component DisplayCanvasCard inherits GlassCard {
                 }
             }
 
-            // Bottom Floating HUD Row: Left Entry-Range Pill + Right Inspector Quick-Control Pill
+            // Bottom Floating HUD Row: Left Entry-Range Pill + Right Edge-Docking Snap Pill
             HorizontalLayout {
                 x: 8px;
                 y: parent.height - 27px;
@@ -497,7 +547,7 @@ export component DisplayCanvasCard inherits GlassCard {
                 alignment: space-between;
                 spacing: 8px;
 
-                // Bottom-Left Floating Entry-Range HUD Pill (matches DisplayCanvasView.entryRangeBadge)
+                // Bottom-Left Floating Entry-Range HUD Pill
                 Rectangle {
                     height: 21px;
                     y: 1px;
@@ -530,155 +580,46 @@ export component DisplayCanvasCard inherits GlassCard {
                     }
                 }
 
-                // Bottom-Right Floating Quick-Control Inspector Pill (matches DisplayCanvasView.inspectorQuickPill)
+                // Bottom-Right Floating Edge-Docking Quick-Snap Pill ([左 | 右 | 上 | 下] ONLY)
                 Rectangle {
-                    height: 23px;
-                    border-radius: 11.5px;
+                    height: 22px;
+                    y: 0.5px;
+                    border-radius: 11px;
                     background: #00000094;
                     border-width: 1px;
                     border-color: #ffffff26;
 
                     HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        spacing: 5px;
+                        padding-left: 3px;
+                        padding-right: 3px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        spacing: 2px;
                         alignment: center;
 
-                        // [手机 | Win | Mac] OS Pill Toggle
-                        Rectangle {
-                            height: 19px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9.5px;
-                            background: #ffffff14;
-
-                            HorizontalLayout {
-                                padding: 1px;
-                                spacing: 1px;
-                                CanvasMiniChip {
-                                    label: "手机";
-                                    selected: root.remote-os-kind == 2;
-                                    active-bg: Theme.capture-emerald;
-                                    clicked => { root.remote-os-changed(2); }
-                                }
-                                CanvasMiniChip {
-                                    label: "Win";
-                                    selected: root.remote-os-kind == 0;
-                                    active-bg: Theme.brand-cyan;
-                                    clicked => { root.remote-os-changed(0); }
-                                }
-                                CanvasMiniChip {
-                                    label: "Mac";
-                                    selected: root.remote-os-kind == 1;
-                                    active-bg: Theme.brand-sapphire;
-                                    clicked => { root.remote-os-changed(1); }
-                                }
-                            }
+                        CanvasMiniChip {
+                            label: "左";
+                            chip-radius: 8px;
+                            selected: root.peer-edge-index == 0;
+                            clicked => { root.edge-changed(0); }
                         }
-
-                        // Divider
-                        Rectangle {
-                            width: 1px;
-                            height: 11px;
-                            y: (parent.height - self.height) / 2;
-                            background: #ffffff28;
+                        CanvasMiniChip {
+                            label: "右";
+                            chip-radius: 8px;
+                            selected: root.peer-edge-index == 1;
+                            clicked => { root.edge-changed(1); }
                         }
-
-                        // Physical Scale Preset Selector: [iPhone | iPad] for Phone, [14" | 16" | 24" | 27"] for Win/Mac
-                        if root.remote-os-kind == 2: Rectangle {
-                            height: 19px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9.5px;
-                            background: #ffffff12;
-
-                            HorizontalLayout {
-                                padding: 1px;
-                                spacing: 1px;
-                                CanvasMiniChip {
-                                    label: "手机";
-                                    selected: root.remote-preset-index == 4;
-                                    active-bg: Theme.capture-emerald;
-                                    clicked => { root.remote-preset-changed(4); }
-                                }
-                                CanvasMiniChip {
-                                    label: "iPad";
-                                    selected: root.remote-preset-index == 5;
-                                    active-bg: Theme.capture-emerald;
-                                    clicked => { root.remote-preset-changed(5); }
-                                }
-                            }
+                        CanvasMiniChip {
+                            label: "上";
+                            chip-radius: 8px;
+                            selected: root.peer-edge-index == 2;
+                            clicked => { root.edge-changed(2); }
                         }
-
-                        if root.remote-os-kind != 2: Rectangle {
-                            height: 19px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 9.5px;
-                            background: #ffffff12;
-
-                            HorizontalLayout {
-                                padding: 1px;
-                                spacing: 1px;
-                                CanvasMiniChip {
-                                    label: "14\"";
-                                    selected: root.remote-preset-index == 0;
-                                    active-bg: Theme.brand-cyan;
-                                    clicked => { root.remote-preset-changed(0); }
-                                }
-                                CanvasMiniChip {
-                                    label: "16\"";
-                                    selected: root.remote-preset-index == 1;
-                                    active-bg: Theme.brand-cyan;
-                                    clicked => { root.remote-preset-changed(1); }
-                                }
-                                CanvasMiniChip {
-                                    label: "24\"";
-                                    selected: root.remote-preset-index == 2;
-                                    active-bg: Theme.brand-cyan;
-                                    clicked => { root.remote-preset-changed(2); }
-                                }
-                                CanvasMiniChip {
-                                    label: "27\"";
-                                    selected: root.remote-preset-index == 3;
-                                    active-bg: Theme.brand-cyan;
-                                    clicked => { root.remote-preset-changed(3); }
-                                }
-                            }
-                        }
-
-                        // Divider
-                        Rectangle {
-                            width: 1px;
-                            height: 11px;
-                            y: (parent.height - self.height) / 2;
-                            background: #ffffff28;
-                        }
-
-                        // [左 | 右 | 上 | 下] Quick Edge Snap
-                        HorizontalLayout {
-                            spacing: 2px;
-                            CanvasMiniChip {
-                                label: "左";
-                                chip-radius: 5px;
-                                selected: root.peer-edge-index == 0;
-                                clicked => { root.edge-changed(0); }
-                            }
-                            CanvasMiniChip {
-                                label: "右";
-                                chip-radius: 5px;
-                                selected: root.peer-edge-index == 1;
-                                clicked => { root.edge-changed(1); }
-                            }
-                            CanvasMiniChip {
-                                label: "上";
-                                chip-radius: 5px;
-                                selected: root.peer-edge-index == 2;
-                                clicked => { root.edge-changed(2); }
-                            }
-                            CanvasMiniChip {
-                                label: "下";
-                                chip-radius: 5px;
-                                selected: root.peer-edge-index == 3;
-                                clicked => { root.edge-changed(3); }
-                            }
+                        CanvasMiniChip {
+                            label: "下";
+                            chip-radius: 8px;
+                            selected: root.peer-edge-index == 3;
+                            clicked => { root.edge-changed(3); }
                         }
                     }
                 }

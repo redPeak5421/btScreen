@@ -10,8 +10,10 @@
 
 pub mod ble_hid_peripheral;
 pub mod bluetooth_enum;
+pub mod capture_hud;
 pub mod clipboard;
 pub mod crypto;
+pub mod device_profile;
 pub mod discovery;
 pub mod display_edid;
 pub mod drag_drop;
@@ -21,5 +23,8 @@ pub mod peer_server;
 pub mod protocol;
 pub mod scancode;
 pub mod session;
+pub mod settings;
 pub mod startup;
 pub mod tray;
+pub mod updater;
+pub mod window_chrome;

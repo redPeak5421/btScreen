@@ -51,12 +51,13 @@ component SleekInput inherits Rectangle {
 component SegmentedChip inherits Rectangle {
     in property <string> label;
     in property <bool> selected;
+    in property <bool> enabled: true;
     in property <color> active-color: Theme.brand-sapphire;
     callback clicked();
 
     height: 22px;
     border-radius: 11px;
-    background: selected ? active-color : (touch.has-hover ? Theme.tile-hover : transparent);
+    background: selected ? active-color : (touch.has-hover && enabled ? Theme.tile-hover : transparent);
 
     HorizontalLayout {
         padding-left: 9px;
@@ -73,8 +74,45 @@ component SegmentedChip inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+}
+
+component SettingToggleTile inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    in property <color> active-color: Theme.brand-sapphire;
+    callback toggled(bool);
+
+    height: 34px;
+    preferred-width: 0px;
+    min-width: 0px;
+    border-radius: 9px;
+    background: Theme.tile-bg;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: 11.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        MacToggleSwitch {
+            y: (parent.height - self.height) / 2;
+            checked <=> root.checked;
+            active-color: root.active-color;
+            toggled(v) => { root.toggled(v); }
+        }
     }
 }
 
@@ -120,7 +158,9 @@ component GuideStepRow inherits Rectangle {
             height: 20px;
             y: (parent.height - self.height) / 2;
             border-radius: 10px;
-            background: root.badge-color.transparentize(0.87);
+            background: root.badge-color.transparentize(0.90);
+            border-width: 1px;
+            border-color: root.badge-color.transparentize(0.78);
 
             HorizontalLayout {
                 padding-left: 8px;
@@ -144,6 +184,8 @@ component ShortcutGridRow inherits Rectangle {
     in property <string> desc;
 
     height: 31px;
+    preferred-width: 0px;
+    min-width: 0px;
     border-radius: 9px;
     background: Theme.tile-bg;
 
@@ -153,7 +195,7 @@ component ShortcutGridRow inherits Rectangle {
         spacing: 8px;
 
         HorizontalLayout {
-            width: 96px;
+            width: 124px;
             spacing: 3px;
             alignment: start;
 
@@ -181,6 +223,7 @@ export component ConnectionPage inherits ScrollView {
     in property <string> status-badge: "服务就绪";
     in property <string> hero-headline: "本机已就绪 · 等待跨屏连接";
     in property <string> hero-subtitle: "其他 Windows 或 Mac 输入下方 6 位配对码即可接入，或直接选择下方设备发起连接";
+    in property <bool> has-ble-adapter: true;
     in property <bool> is-connected: false;
     in property <bool> is-connecting: false;
     in property <bool> is-capturing: false;
@@ -189,6 +232,7 @@ export component ConnectionPage inherits ScrollView {
     in property <bool> is-ble-connected: false;
 
     // Local Peer Server
+    in-out property <bool> enable-lan-server: true;
     in property <string> local-endpoint: "初始化中…";
     in property <string> local-port-text: "58221";
     in property <string> local-pairing-code-formatted: "--- ---";
@@ -199,7 +243,7 @@ export component ConnectionPage inherits ScrollView {
     in-out property <string> pairing-code-input: "";
     in-out property <bool> enable-edge-transition: true;
 
-    // Display Canvas properties
+    // Display Canvas properties (auto-detected platform & scale)
     in property <string> local-display-name: "Windows";
     in property <string> local-display-spec: "";
     in property <string> local-display-edid: "";
@@ -208,10 +252,10 @@ export component ConnectionPage inherits ScrollView {
     in property <length> local-tile-h: 96px;
     in property <float> local-cursor-u: 0.72;
     in property <float> local-cursor-v: 0.48;
-    in property <string> remote-peer-name: "待连接对端";
-    in property <int> remote-os-kind: 0;
-    in property <int> remote-preset-index: 1;
-    in property <string> remote-size-label: "16\"";
+    in property <string> remote-peer-name: "待连接设备";
+    in property <int> remote-os-kind: 0; // 0=Placeholder, 1=Windows, 2=macOS, 3=iOS, 4=Android
+    in property <bool> remote-is-tablet: false;
+    in property <string> remote-model-label: "连接后自动匹配";
     in property <length> remote-tile-w: 132px;
     in property <length> remote-tile-h: 82px;
     in-out property <int> peer-edge-index: 1;
@@ -231,23 +275,27 @@ export component ConnectionPage inherits ScrollView {
     callback toggle-ble-capture-clicked();
     callback copy-code-clicked();
     callback refresh-code-clicked();
+    callback lan-server-toggled(bool);
     callback open-guide-clicked();
     callback open-downloads-clicked();
     callback filter-changed(int);
     callback select-device(int, string, string, bool);
     callback edge-changed(int);
-    callback remote-os-changed(int);
-    callback remote-preset-changed(int);
     callback edge-transition-toggled(bool);
     callback canvas-drag-to(length, length, length, length);
 
+    // Calm status accent — NEVER red solely because a desktop PC lacks Bluetooth hardware
     property <color> hero-accent: is-capturing
         ? Theme.capture-emerald
-        : (status-kind == 2
-            ? Theme.brand-sapphire
-            : (status-kind == 1
-                ? Theme.brand-cyan
-                : (status-kind == 3 ? Theme.danger-coral : Theme.brand-sapphire)));
+        : ((is-connected || is-ble-connected)
+            ? Theme.capture-emerald
+            : (status-kind == 2
+                ? Theme.brand-sapphire
+                : (status-kind == 1
+                    ? Theme.brand-cyan
+                    : (status-kind == 3 && has-ble-adapter
+                        ? Theme.danger-coral
+                        : Theme.brand-sapphire))));
 
     VerticalLayout {
         padding: 16px;
@@ -259,6 +307,7 @@ export component ConnectionPage inherits ScrollView {
             title: "设备连接";
 
             TactilePillButton {
+                y: (parent.height - self.height) / 2;
                 label: root.is-scanning ? "扫描中…" : "扫描局域网";
                 variant: 3;
                 compact: true;
@@ -268,6 +317,7 @@ export component ConnectionPage inherits ScrollView {
             }
 
             TactilePillButton {
+                y: (parent.height - self.height) / 2;
                 label: "刷新屏幕";
                 variant: 3;
                 compact: true;
@@ -276,7 +326,7 @@ export component ConnectionPage inherits ScrollView {
             }
         }
 
-        // 2. Hero Control Card (matches ConnectionView.heroControlCard)
+        // 2. Hero Control Card
         GlassCard {
             highlighted: root.is-connected || root.is-ble-connected || root.is-capturing;
             accent-color: root.hero-accent;
@@ -290,13 +340,13 @@ export component ConnectionPage inherits ScrollView {
                     spacing: 13px;
                     horizontal-stretch: 1;
 
-                    // Glowing 52x52 Connection Orb
+                    // Calm Glowing Connection Orb
                     Rectangle {
                         width: 50px;
                         height: 50px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 25px;
-                        background: root.hero-accent.transparentize(0.86);
+                        background: root.hero-accent.transparentize(0.88);
 
                         Rectangle {
                             width: 40px;
@@ -306,10 +356,12 @@ export component ConnectionPage inherits ScrollView {
                             border-radius: 20px;
                             background: root.is-capturing
                                 ? Theme.capture-gradient
-                                : (root.status-kind == 3 ? Theme.danger-gradient : Theme.brand-gradient);
+                                : (root.status-kind == 3 && root.has-ble-adapter
+                                    ? Theme.danger-gradient
+                                    : Theme.brand-gradient);
                             drop-shadow-blur: 8px;
                             drop-shadow-offset-y: 2px;
-                            drop-shadow-color: root.hero-accent.transparentize(0.65);
+                            drop-shadow-color: root.hero-accent.transparentize(0.68);
 
                             VectorIcon {
                                 width: 18px;
@@ -363,7 +415,7 @@ export component ConnectionPage inherits ScrollView {
                     }
                 }
 
-                // Right Hero Capsule Actions (1:1 parity with macOS ConnectionView)
+                // Right Hero Capsule Actions
                 HorizontalLayout {
                     spacing: 7px;
                     alignment: end;
@@ -385,12 +437,19 @@ export component ConnectionPage inherits ScrollView {
                         clicked => { root.disconnect-clicked(); }
                     }
 
-                    TactilePillButton {
+                    if root.has-ble-adapter: TactilePillButton {
                         y: (parent.height - self.height) / 2;
                         label: root.is-ble-advertising ? "暂停蓝牙广播" : "开启手机蓝牙连接";
                         variant: root.is-ble-advertising ? 3 : 0;
                         icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
                         clicked => { root.toggle-ble-advertising-clicked(); }
+                    }
+
+                    if !root.has-ble-adapter: StatusBadgePill {
+                        y: (parent.height - self.height) / 2;
+                        text: "仅局域网模式";
+                        accent: Theme.neutral-pill;
+                        show-dot: false;
                     }
 
                     TactilePillButton {
@@ -418,21 +477,19 @@ export component ConnectionPage inherits ScrollView {
             local-cursor-v: root.local-cursor-v;
             remote-peer-name: root.remote-peer-name;
             remote-os-kind: root.remote-os-kind;
-            remote-preset-index: root.remote-preset-index;
-            remote-size-label: root.remote-size-label;
+            remote-is-tablet: root.remote-is-tablet;
+            remote-model-label: root.remote-model-label;
             remote-tile-w: root.remote-tile-w;
             remote-tile-h: root.remote-tile-h;
             peer-edge-index <=> root.peer-edge-index;
             peer-offset-ratio <=> root.peer-offset-ratio;
             entry-range-text: root.entry-range-text;
             edge-changed(e) => { root.edge-changed(e); }
-            remote-os-changed(o) => { root.remote-os-changed(o); }
-            remote-preset-changed(p) => { root.remote-preset-changed(p); }
             edge-transition-toggled(v) => { root.edge-transition-toggled(v); }
             canvas-drag-to(mx, my, cw, ch) => { root.canvas-drag-to(mx, my, cw, ch); }
         }
 
-        // 4. Compact LAN Peer Pairing & Quick-Connect Card (matches windowsLANPairingCard)
+        // 4. Compact LAN Peer Pairing & Quick-Connect Card
         GlassCard {
             highlighted: root.is-connected;
             accent-color: Theme.capture-emerald;
@@ -441,7 +498,7 @@ export component ConnectionPage inherits ScrollView {
                 padding: 12px;
                 spacing: 9px;
 
-                // Top Row: Local Peer Server + Clickable 6-Digit Pairing Code Pill
+                // Top Row: Local Peer Server + Pairing Code + Live Server Toggle
                 HorizontalLayout {
                     spacing: 11px;
                     alignment: space-between;
@@ -455,7 +512,9 @@ export component ConnectionPage inherits ScrollView {
                             height: 34px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 8px;
-                            background: (root.is-connected ? Theme.capture-emerald : Theme.brand-cyan).transparentize(0.85);
+                            background: (root.is-connected
+                                ? Theme.capture-emerald
+                                : (root.enable-lan-server ? Theme.brand-sapphire : Theme.neutral-pill)).transparentize(0.88);
 
                             VectorIcon {
                                 width: 17px;
@@ -463,7 +522,9 @@ export component ConnectionPage inherits ScrollView {
                                 x: 8.5px;
                                 y: 8.5px;
                                 commands: "M5 12.55a11 11 0 0 1 14.08 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
-                                icon-color: root.is-connected ? Theme.capture-emerald : Theme.brand-cyan;
+                                icon-color: root.is-connected
+                                    ? Theme.capture-emerald
+                                    : (root.enable-lan-server ? Theme.brand-sapphire : Theme.neutral-pill);
                                 icon-stroke-width: 2px;
                             }
                         }
@@ -483,17 +544,27 @@ export component ConnectionPage inherits ScrollView {
                                     font-size: 13px;
                                     font-weight: 600;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
 
                                 StatusBadgePill {
                                     y: (parent.height - self.height) / 2;
-                                    text: root.local-endpoint;
-                                    accent: root.is-connected ? Theme.capture-emerald : Theme.brand-cyan;
+                                    text: root.enable-lan-server ? root.local-endpoint : "服务已关闭";
+                                    accent: root.is-connected
+                                        ? Theme.capture-emerald
+                                        : (root.enable-lan-server ? Theme.brand-sapphire : Theme.neutral-pill);
                                 }
                             }
 
-                            Text {
+                            if root.enable-lan-server: Text {
                                 text: "其他设备连接本机请输入右侧 6 位配对码（端口 " + root.local-port-text + " · X25519 + ChaCha20 加密 · 1–2ms）";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+
+                            if !root.enable-lan-server: Text {
+                                text: "局域网对等服务已关闭，打开开关后可与其他 Windows / Mac 加密互控";
                                 color: Theme.text-secondary;
                                 font-size: 11px;
                                 overflow: elide;
@@ -501,12 +572,12 @@ export component ConnectionPage inherits ScrollView {
                         }
                     }
 
-                    // Right Pairing Code Pill + Refresh Button
+                    // Right Pairing Code Pill + Refresh Button + LAN Server Toggle Switch
                     HorizontalLayout {
                         spacing: 7px;
                         alignment: end;
 
-                        Rectangle {
+                        if root.enable-lan-server: Rectangle {
                             height: 28px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 7px;
@@ -547,19 +618,26 @@ export component ConnectionPage inherits ScrollView {
                             }
                         }
 
-                        TactilePillButton {
+                        if root.enable-lan-server: TactilePillButton {
                             y: (parent.height - self.height) / 2;
-                            label: "刷新配对码";
+                            label: "刷新";
                             variant: 3;
                             compact: true;
                             icon-commands: "M3 12a9 9 0 0 1 15-6.7L21 8 M21 3v5h-5";
                             clicked => { root.refresh-code-clicked(); }
                         }
+
+                        MacToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked <=> root.enable-lan-server;
+                            active-color: Theme.brand-sapphire;
+                            toggled(v) => { root.lan-server-toggled(v); }
+                        }
                     }
                 }
 
-                // Bottom Inline Quick-Connect Bar
-                Rectangle {
+                // Bottom Inline Quick-Connect Bar (shown when LAN service is enabled)
+                if root.enable-lan-server: Rectangle {
                     height: 42px;
                     border-radius: 9px;
                     background: Theme.tile-bg;
@@ -616,7 +694,7 @@ export component ConnectionPage inherits ScrollView {
             }
         }
 
-        // 5. Unified Device List Card (matches ConnectionView.deviceListCard)
+        // 5. Unified Device List Card
         GlassCard {
             VerticalLayout {
                 padding: 12px;
@@ -628,9 +706,10 @@ export component ConnectionPage inherits ScrollView {
                     icon-commands: "M2 5h13v10H2z M15 9h7v8h-7z M6 19h5 M17 20h3";
                     icon-accent: Theme.brand-sapphire;
 
-                    // Capsule Segmented Filter (matches routingModeSegmentedControl)
+                    // Capsule Segmented Filter
                     Rectangle {
                         height: 26px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 13px;
                         background: Theme.tile-bg;
 
@@ -641,6 +720,7 @@ export component ConnectionPage inherits ScrollView {
                             SegmentedChip {
                                 label: "全部";
                                 selected: root.device-filter-index == 0;
+                                active-color: Theme.brand-sapphire;
                                 clicked => {
                                     root.device-filter-index = 0;
                                     root.filter-changed(0);
@@ -649,7 +729,7 @@ export component ConnectionPage inherits ScrollView {
                             SegmentedChip {
                                 label: "局域网";
                                 selected: root.device-filter-index == 1;
-                                active-color: Theme.brand-cyan;
+                                active-color: Theme.brand-sapphire;
                                 clicked => {
                                     root.device-filter-index = 1;
                                     root.filter-changed(1);
@@ -725,7 +805,7 @@ export component ConnectionPage inherits ScrollView {
                                     ? Theme.capture-emerald
                                     : (dev.is-online
                                         ? Theme.capture-emerald
-                                        : (dev.kind == 3 ? Theme.neutral-slate : Theme.brand-sapphire));
+                                        : (dev.kind == 3 ? Theme.neutral-pill : Theme.brand-sapphire));
                             }
 
                             // Vector OS / Device Icon
@@ -741,7 +821,7 @@ export component ConnectionPage inherits ScrollView {
                                             ? "M6.5 6.5l11 11L12 22V2l5.5 5.5-11 11"
                                             : "M3 4h18v12H3z M8 20h8 M12 16v4"));
                                 icon-color: dev.is-online
-                                    ? (dev.os-kind == 0 ? Theme.brand-cyan : Theme.brand-sapphire)
+                                    ? Theme.brand-sapphire
                                     : Theme.text-secondary;
                                 icon-stroke-width: 1.8px;
                             }
@@ -762,13 +842,13 @@ export component ConnectionPage inherits ScrollView {
                                     ? Theme.capture-emerald
                                     : (dev.is-online
                                         ? Theme.capture-emerald
-                                        : (dev.has-ltk ? Theme.brand-sapphire : Theme.neutral-slate));
+                                        : (dev.has-ltk ? Theme.brand-sapphire : Theme.neutral-pill));
                             }
 
                             StatusBadgePill {
                                 y: (parent.height - self.height) / 2;
                                 text: dev.transport-badge;
-                                accent: dev.kind == 3 ? Theme.neutral-slate : Theme.brand-cyan;
+                                accent: Theme.neutral-pill;
                                 show-dot: false;
                             }
 
@@ -787,9 +867,9 @@ export component ConnectionPage inherits ScrollView {
                             label: dev.kind == 0
                                 ? "已连接"
                                 : (dev.kind == 3
-                                    ? (dev.os-kind == 2 ? "蓝牙控手机" : "详情")
+                                    ? (dev.os-kind == 2 && root.has-ble-adapter ? "蓝牙控手机" : "预览模型")
                                     : (dev.has-ltk ? "填入免码" : "填入地址"));
-                            variant: dev.kind == 0 ? 1 : (dev.kind == 3 && dev.os-kind == 2 ? 0 : 3);
+                            variant: dev.kind == 0 ? 1 : (dev.kind == 3 && dev.os-kind == 2 && root.has-ble-adapter ? 0 : 3);
                             compact: true;
                             clicked => {
                                 root.select-device(dev.kind, dev.name, dev.endpoint, dev.has-ltk);
@@ -837,15 +917,16 @@ export component FileTransferPage inherits ScrollView {
             title: "文件互传";
 
             StatusBadgePill {
+                y: (parent.height - self.height) / 2;
                 text: root.is-connected ? "加密通道已就绪" : "本机监听就绪";
                 accent: root.is-connected ? Theme.capture-emerald : Theme.brand-sapphire;
             }
         }
 
-        // Card 1: Two-Column File Transfer & Clipboard Sync (mirrors FileTransferView Card 1)
+        // Card 1: Two-Column File Transfer & Clipboard Sync
         GlassCard {
             highlighted: root.is-connected;
-            accent-color: Theme.brand-cyan;
+            accent-color: Theme.capture-emerald;
 
             VerticalLayout {
                 padding: 13px;
@@ -858,8 +939,9 @@ export component FileTransferPage inherits ScrollView {
                     icon-accent: Theme.brand-sapphire;
 
                     StatusBadgePill {
+                        y: (parent.height - self.height) / 2;
                         text: root.is-connected ? ("已连：" + root.target-device-name) : "未连接对端";
-                        accent: root.is-connected ? Theme.capture-emerald : Theme.neutral-slate;
+                        accent: root.is-connected ? Theme.capture-emerald : Theme.neutral-pill;
                     }
                 }
 
@@ -873,7 +955,7 @@ export component FileTransferPage inherits ScrollView {
                         border-radius: 10px;
                         background: Theme.tile-bg;
                         border-width: 1.2px;
-                        border-color: (root.is-connected ? Theme.capture-emerald : Theme.brand-sapphire).transparentize(0.55);
+                        border-color: (root.is-connected ? Theme.capture-emerald : Theme.brand-sapphire).transparentize(0.62);
 
                         HorizontalLayout {
                             padding-left: 14px;
@@ -889,7 +971,7 @@ export component FileTransferPage inherits ScrollView {
                                     height: 42px;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 21px;
-                                    background: (root.is-connected ? Theme.capture-emerald : Theme.brand-sapphire).transparentize(0.86);
+                                    background: (root.is-connected ? Theme.capture-emerald : Theme.brand-sapphire).transparentize(0.88);
 
                                     VectorIcon {
                                         width: 19px;
@@ -940,10 +1022,10 @@ export component FileTransferPage inherits ScrollView {
                         height: 82px;
                         border-radius: 10px;
                         background: clip-touch.has-hover
-                            ? Theme.capture-emerald.transparentize(0.84)
-                            : Theme.capture-emerald.transparentize(0.90);
+                            ? Theme.capture-emerald.transparentize(0.86)
+                            : Theme.capture-emerald.transparentize(0.91);
                         border-width: 1px;
-                        border-color: Theme.capture-emerald.transparentize(0.65);
+                        border-color: Theme.capture-emerald.transparentize(0.70);
 
                         VerticalLayout {
                             padding: 12px;
@@ -997,7 +1079,7 @@ export component FileTransferPage inherits ScrollView {
             }
         }
 
-        // Card 2: Side-by-Side Protocol & Storage Info (mirrors FileTransferView Card 2)
+        // Card 2: Side-by-Side Protocol & Storage Info
         GlassCard {
             VerticalLayout {
                 padding: 13px;
@@ -1016,6 +1098,8 @@ export component FileTransferPage inherits ScrollView {
                     // Left Column: LAN Encrypted Channel
                     Rectangle {
                         horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
                         border-radius: 9px;
                         background: Theme.tile-bg;
                         border-width: 1px;
@@ -1056,6 +1140,8 @@ export component FileTransferPage inherits ScrollView {
                     // Right Column: Verified Download Directory + Loopback Test
                     Rectangle {
                         horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
                         border-radius: 9px;
                         background: Theme.tile-bg;
                         border-width: 1px;
@@ -1152,6 +1238,7 @@ export component GuidePage inherits ScrollView {
             }
 
             TactilePillButton {
+                y: (parent.height - self.height) / 2;
                 label: "返回连接";
                 variant: 3;
                 compact: true;
@@ -1180,7 +1267,7 @@ export component GuidePage inherits ScrollView {
                     spacing: 5px;
                     GuideStepRow {
                         label: "启动双端";
-                        detail: "在两台 Windows 10/11 电脑上分别双击运行 btScreen-WinAgent.exe（免安装绿色单文件）";
+                        detail: "在两台 Windows 10/11 电脑上分别安装或运行 btScreen，应用启动后即自动就绪局域网配对服务";
                         badge: "第 1 步";
                         badge-color: Theme.brand-sapphire;
                     }
@@ -1194,13 +1281,13 @@ export component GuidePage inherits ScrollView {
                         label: "免码重连";
                         detail: "首次 6 位配对码校验通过后自动安全保存 LTK 长期密钥，后续重连留空配对码即可秒连";
                         badge: "免输码";
-                        badge-color: Theme.brand-cyan;
+                        badge-color: Theme.brand-sapphire;
                     }
                     GuideStepRow {
                         label: "排列屏幕";
-                        detail: "在「屏幕位置排列」深色画板上直接拖动对端屏幕对齐左右上下边缘，滑过绿线即可跨屏控制";
-                        badge: "真实比例";
-                        badge-color: Theme.brand-sapphire;
+                        detail: "连接后自动识别系统与屏幕比例，在深色画板上拖动对端对齐左右上下边缘，滑过绿线即可跨屏控制";
+                        badge: "自动匹配";
+                        badge-color: Theme.neutral-pill;
                     }
                 }
 
@@ -1220,15 +1307,15 @@ export component GuidePage inherits ScrollView {
                     }
                     GuideStepRow {
                         label: "快捷键映射";
-                        detail: "Mac 控制本机 Windows 时自动保留 Mac 肌肉记忆（⌘C/V → Ctrl+C/V、⌘Tab → Alt+Tab、⌘Q → Alt+F4）";
+                        detail: "Mac 控制本机 Windows 时自动保留 Mac 肌肉记忆（Cmd+C/V → Ctrl+C/V、Cmd+Tab → Alt+Tab、Cmd+Q → Alt+F4）";
                         badge: "自动映射";
-                        badge-color: Theme.brand-cyan;
+                        badge-color: Theme.brand-sapphire;
                     }
                     GuideStepRow {
                         label: "纯蓝牙兜底";
                         detail: "若办公网隔离局域网，可在 Windows「设置 › 蓝牙」直接配对 Mac（无需运行本程序）实现基础蓝牙键鼠控制";
                         badge: "免装兜底";
-                        badge-color: Theme.neutral-slate;
+                        badge-color: Theme.neutral-pill;
                     }
                 }
 
@@ -1236,13 +1323,13 @@ export component GuidePage inherits ScrollView {
                     spacing: 5px;
                     GuideStepRow {
                         label: "开启广播";
-                        detail: "先在「设备连接」点「开启手机蓝牙连接」启动 0x1812 键鼠外设服务（日志会实时显示网卡是否支持外设模式）";
+                        detail: "先在「设备连接」点「开启手机蓝牙连接」启动 0x1812 键鼠外设服务（需蓝牙网卡支持 Peripheral 角色）";
                         badge: "第 1 步";
                         badge-color: Theme.brand-sapphire;
                     }
                     GuideStepRow {
                         label: "忽略旧配对";
-                        detail: "若手机此前已在 Windows 系统蓝牙里普通配对过本机，请先在手机「设置 › 蓝牙」点 ⓘ 忽略此设备，再重新点击本机名称连接";
+                        detail: "若手机此前已在 Windows 系统蓝牙里普通配对过本机，请先在手机「设置 › 蓝牙」点右侧 (i) 忽略此设备，再重新点击本机名称连接";
                         badge: "必做";
                         badge-color: Theme.warning-amber;
                     }
@@ -1254,15 +1341,15 @@ export component GuidePage inherits ScrollView {
                     }
                     GuideStepRow {
                         label: "开始控制";
-                        detail: "手机订阅键鼠后点「开始控制手机」或滑过绿线即可直控；支持 Ctrl+A/C/V/X/Z 自动转 ⌘，按 Ctrl+Alt+Tab 或连按三次 Esc 返回";
-                        badge: "自动映射 ⌘";
-                        badge-color: Theme.brand-cyan;
+                        detail: "手机订阅键鼠后点「开始控制手机」或滑过绿线即可直控；iOS 自动支持 Ctrl+A/C/V/X/Z 转 Cmd，按 Ctrl+Alt+Tab 或连按三次 Esc 返回";
+                        badge: "自动映射 Cmd";
+                        badge-color: Theme.brand-sapphire;
                     }
                 }
             }
         }
 
-        // Card 2: Two-Column Shortcuts Cheat Sheet (mirrors IOSGuideView.shortcutsCard)
+        // Card 2: Two-Column Shortcuts Cheat Sheet
         GlassCard {
             VerticalLayout {
                 padding: 13px;
@@ -1280,12 +1367,12 @@ export component GuidePage inherits ScrollView {
                     ShortcutGridRow {
                         horizontal-stretch: 1;
                         key1: "Ctrl"; key2: "Alt"; key3: "Tab";
-                        desc: "一键切换进入/退出手机控制（或连按 3 次 Esc）";
+                        desc: "一键切换进入/退出控制（或连按 3 次 Esc）";
                     }
                     ShortcutGridRow {
                         horizontal-stretch: 1;
                         key1: "Ctrl"; key2: "C / V";
-                        desc: "控手机自动转 ⌘+A/C/V/X/Z（Ctrl+Y 转 ⌘⇧Z 重做）";
+                        desc: "控 iOS 自动转 Cmd+A/C/V/X/Z（Ctrl+Y 转 Cmd+Shift+Z 重做）";
                     }
                 }
 
@@ -1293,12 +1380,12 @@ export component GuidePage inherits ScrollView {
                     spacing: 8px;
                     ShortcutGridRow {
                         horizontal-stretch: 1;
-                        key1: "⌘"; key2: "Tab";
+                        key1: "Cmd"; key2: "Tab";
                         desc: "自动映射为 Windows Alt+Tab 窗口切换";
                     }
                     ShortcutGridRow {
                         horizontal-stretch: 1;
-                        key1: "⌘"; key2: "⇧"; key3: "V";
+                        key1: "Cmd"; key2: "Shift"; key3: "V";
                         desc: "局域网同步跨机剪贴板并自动触发粘贴";
                     }
                 }
@@ -1307,12 +1394,12 @@ export component GuidePage inherits ScrollView {
                     spacing: 8px;
                     ShortcutGridRow {
                         horizontal-stretch: 1;
-                        key1: "⌘"; key2: "Q";
+                        key1: "Cmd"; key2: "Q";
                         desc: "自动映射为 Alt+F4 关闭当前窗口";
                     }
                     ShortcutGridRow {
                         horizontal-stretch: 1;
-                        key1: "⌘"; key2: "⇧"; key3: "3";
+                        key1: "Cmd"; key2: "Shift"; key3: "3";
                         desc: "调用 Windows 截屏工具（Win+Shift+S）";
                     }
                 }
@@ -1325,10 +1412,34 @@ export component GuidePage inherits ScrollView {
 // PAGE 4: 设置 (mirrors macos/Sources/btScreenApp/SettingsView.swift)
 // ============================================================================
 export component SettingsPage inherits ScrollView {
+    in property <string> app-version: "1.4.0";
     in property <[DisplayRowItem]> local-displays: [];
+
+    // Control & behavior preferences
     in-out property <bool> enable-edge-transition: true;
     in-out property <bool> minimize-on-close: true;
+    in-out property <bool> show-floating-hud: true;
+    in-out property <bool> lock-cursor-while-capturing: true;
+    in-out property <bool> enable-triple-esc: true;
+    in-out property <bool> enable-shortcut-mapping: true;
+    in-out property <bool> enable-lan-server: true;
+    in-out property <bool> auto-check-updates: true;
     in-out property <bool> launch-at-login: false;
+    in-out property <int> input-switch-shortcut-index: 0; // 0=Win+Space, 1=Ctrl+Space, 2=Alt+Shift
+
+    // Software updater state
+    in-out property <int> update-channel-index: 0; // 0=Release, 1=Prerelease
+    in property <int> update-status-kind: 0;       // 0=idle/checking, 1=up-to-date, 2=update-available, 3=error
+    in property <bool> is-checking-update: false;
+    in property <bool> is-downloading-update: false;
+    in property <bool> update-is-prerelease: false;
+    in property <string> update-available-version: "";
+    in property <string> update-status-text: "";
+    in property <string> update-asset-size: "";
+    in property <string> update-release-notes: "";
+    in property <string> update-download-label: "";
+
+    // Diagnostics & logs
     in property <bool> is-connected: false;
     in property <bool> is-self-testing: false;
     in property <string> self-test-badge: "";
@@ -1336,14 +1447,30 @@ export component SettingsPage inherits ScrollView {
     in property <string> log-text: "";
     in property <int> log-count: 0;
 
+    // Callbacks
     callback refresh-displays-clicked();
     callback edge-transition-toggled(bool);
+    callback minimize-on-close-toggled(bool);
+    callback show-floating-hud-toggled(bool);
+    callback lock-cursor-toggled(bool);
+    callback triple-esc-toggled(bool);
+    callback shortcut-mapping-toggled(bool);
+    callback lan-server-toggled(bool);
+    callback auto-check-updates-toggled(bool);
     callback launch-at-login-toggled(bool);
+    callback input-switch-shortcut-changed(int);
+    callback update-channel-changed(int);
+    callback check-updates-clicked();
+    callback switch-to-pre-and-check-clicked();
+    callback download-update-clicked();
+    callback open-release-page-clicked();
     callback run-self-test-clicked();
     callback minimize-to-tray-clicked();
     callback copy-logs-clicked();
     callback clear-logs-clicked();
     callback open-downloads-clicked();
+
+    property <color> update-accent: root.update-is-prerelease ? Theme.warning-amber : Theme.capture-emerald;
 
     VerticalLayout {
         padding: 16px;
@@ -1354,7 +1481,474 @@ export component SettingsPage inherits ScrollView {
             title: "设置";
         }
 
-        // Card 1: Local Displays & Real EDID Topology
+        // Card 1: Software Update (mirrors SettingsView.softwareUpdateCard)
+        GlassCard {
+            highlighted: root.update-status-kind == 2;
+            accent-color: root.update-accent;
+
+            VerticalLayout {
+                padding: 13px;
+                spacing: 8px;
+
+                SectionHeader {
+                    title: "软件更新";
+                    subtitle: "当前版本 v" + root.app-version;
+                    icon-commands: "M12 3v12 M7 10l5 5 5-5 M5 19h14";
+                    icon-accent: Theme.brand-sapphire;
+
+                    // [ 正式版 Release | 预览版 Pre ] Channel Picker
+                    Rectangle {
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 13px;
+                        background: Theme.tile-bg;
+                        border-width: 1px;
+                        border-color: Theme.tile-border;
+                        opacity: (root.is-checking-update || root.is-downloading-update) ? 0.55 : 1.0;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+
+                            SegmentedChip {
+                                label: "正式版 Release";
+                                selected: root.update-channel-index == 0;
+                                enabled: !root.is-checking-update && !root.is-downloading-update;
+                                active-color: Theme.brand-sapphire;
+                                clicked => {
+                                    root.update-channel-index = 0;
+                                    root.update-channel-changed(0);
+                                }
+                            }
+                            SegmentedChip {
+                                label: "预览版 Pre";
+                                selected: root.update-channel-index == 1;
+                                enabled: !root.is-checking-update && !root.is-downloading-update;
+                                active-color: Theme.warning-amber;
+                                clicked => {
+                                    root.update-channel-index = 1;
+                                    root.update-channel-changed(1);
+                                }
+                            }
+                        }
+                    }
+
+                    TactilePillButton {
+                        y: (parent.height - self.height) / 2;
+                        label: root.is-checking-update ? "检查中…" : "检查更新";
+                        variant: 0;
+                        compact: true;
+                        enabled: !root.is-checking-update && !root.is-downloading-update;
+                        icon-commands: "M3 12a9 9 0 0 1 15-6.7L21 8 M21 3v5h-5";
+                        clicked => { root.check-updates-clicked(); }
+                    }
+                }
+
+                // State 1: Up-to-date
+                if root.update-status-kind == 1: Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: Theme.tile-bg;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        VectorIcon {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            commands: "M22 11.08V12a10 10 0 1 1 -5.93 -9.14 M22 4L12 14.01l-3 -3";
+                            icon-color: Theme.capture-emerald;
+                            icon-stroke-width: 2px;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-status-text;
+                            color: Theme.text-secondary;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if root.update-channel-index == 0: TactilePillButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "切到 Pre 检查";
+                            variant: 3;
+                            compact: true;
+                            enabled: !root.is-checking-update;
+                            clicked => { root.switch-to-pre-and-check-clicked(); }
+                        }
+                    }
+                }
+
+                // State 2: Update Available
+                if root.update-status-kind == 2: Rectangle {
+                    border-radius: 10px;
+                    background: root.update-accent.transparentize(0.92);
+                    border-width: 1px;
+                    border-color: root.update-accent.transparentize(0.72);
+
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            alignment: start;
+
+                            StatusBadgePill {
+                                y: (parent.height - self.height) / 2;
+                                text: root.update-available-version != ""
+                                    ? (root.update-is-prerelease
+                                        ? ("发现预览版 v" + root.update-available-version)
+                                        : ("发现新版本 v" + root.update-available-version))
+                                    : root.update-status-text;
+                                accent: root.update-accent;
+                            }
+
+                            if root.update-is-prerelease: StatusBadgePill {
+                                y: (parent.height - self.height) / 2;
+                                text: "Pre-release";
+                                accent: Theme.warning-amber;
+                                show-dot: false;
+                            }
+
+                            if root.update-asset-size != "": Text {
+                                text: root.update-asset-size;
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.update-release-notes != "": Rectangle {
+                            border-radius: 8px;
+                            background: Theme.tile-bg;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: root.update-release-notes;
+                                    color: Theme.text-primary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            TactilePillButton {
+                                label: root.is-downloading-update
+                                    ? (root.update-download-label != "" ? root.update-download-label : "下载中…")
+                                    : "立即下载并安装";
+                                variant: 1;
+                                compact: true;
+                                enabled: !root.is-downloading-update;
+                                icon-commands: "M12 3v12 M7 10l5 5 5-5 M5 19h14";
+                                clicked => { root.download-update-clicked(); }
+                            }
+
+                            TactilePillButton {
+                                label: "打开发布页";
+                                variant: 3;
+                                compact: true;
+                                clicked => { root.open-release-page-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                // State 3: Update Check Error
+                if root.update-status-kind == 3: Rectangle {
+                    min-height: 36px;
+                    border-radius: 9px;
+                    background: Theme.danger-coral.transparentize(0.92);
+                    border-width: 1px;
+                    border-color: Theme.danger-coral.transparentize(0.76);
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 10px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 8px;
+
+                        VectorIcon {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71 -3L13.71 3.86a2 2 0 0 0 -3.42 0z M12 9v4 M12 17h.01";
+                            icon-color: Theme.danger-coral;
+                            icon-stroke-width: 2px;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-status-text;
+                            color: Theme.text-secondary;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        TactilePillButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "打开发布页";
+                            variant: 3;
+                            compact: true;
+                            clicked => { root.open-release-page-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 2: Core Control & Behavior (macOS parity toggles + IME shortcut)
+        GlassCard {
+            VerticalLayout {
+                padding: 13px;
+                spacing: 7px;
+
+                SectionHeader {
+                    title: "常用控制与行为";
+                    subtitle: "跨屏交互、安全脱离与系统托盘偏好";
+                    icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+                    icon-accent: Theme.brand-sapphire;
+                }
+
+                // Emergency Exit & Toggle Hotkey Row
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: Theme.tile-bg;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "切换与紧急脱离";
+                                color: Theme.text-primary;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Keycap { y: (parent.height - self.height) / 2; label: "Ctrl"; }
+                            Keycap { y: (parent.height - self.height) / 2; label: "Alt"; }
+                            Keycap { y: (parent.height - self.height) / 2; label: "Tab"; }
+                            Text {
+                                text: "/";
+                                color: Theme.text-tertiary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                            Keycap { y: (parent.height - self.height) / 2; label: "Esc"; }
+                            Keycap { y: (parent.height - self.height) / 2; label: "×3"; }
+                        }
+
+                        Text {
+                            text: "一键切换控制，或 2 秒内连按三次 Esc 立即返回电脑";
+                            color: Theme.text-secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // 2-Column Behavior Toggles (Row 1)
+                HorizontalLayout {
+                    spacing: 8px;
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "滑过边缘自动进入对端";
+                        checked <=> root.enable-edge-transition;
+                        active-color: Theme.capture-emerald;
+                        toggled(v) => { root.edge-transition-toggled(v); }
+                    }
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "关闭窗口时最小化至托盘";
+                        checked <=> root.minimize-on-close;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.minimize-on-close-toggled(v); }
+                    }
+                }
+
+                // 2-Column Behavior Toggles (Row 2)
+                HorizontalLayout {
+                    spacing: 8px;
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "进入设备时显示顶部胶囊提示";
+                        checked <=> root.show-floating-hud;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.show-floating-hud-toggled(v); }
+                    }
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "进入设备时隐藏电脑光标";
+                        checked <=> root.lock-cursor-while-capturing;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.lock-cursor-toggled(v); }
+                    }
+                }
+
+                // 2-Column Behavior Toggles (Row 3)
+                HorizontalLayout {
+                    spacing: 8px;
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "连按三次 Esc 退出控制";
+                        checked <=> root.enable-triple-esc;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.triple-esc-toggled(v); }
+                    }
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "电脑常用快捷键自动转换";
+                        checked <=> root.enable-shortcut-mapping;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.shortcut-mapping-toggled(v); }
+                    }
+                }
+
+                // 2-Column Behavior Toggles (Row 4)
+                HorizontalLayout {
+                    spacing: 8px;
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "开启局域网对等配对服务";
+                        checked <=> root.enable-lan-server;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.lan-server-toggled(v); }
+                    }
+                    SettingToggleTile {
+                        horizontal-stretch: 1;
+                        label: "启动时自动检查新版本";
+                        checked <=> root.auto-check-updates;
+                        active-color: Theme.brand-sapphire;
+                        toggled(v) => { root.auto-check-updates-toggled(v); }
+                    }
+                }
+
+                // Full-width Launch at Windows Login Row
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: Theme.tile-bg;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            Text {
+                                text: "开机自动启动（静默驻留系统托盘）";
+                                color: Theme.text-primary;
+                                font-size: 11.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "写入当前用户启动项，无需管理员权限";
+                                color: Theme.text-tertiary;
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        MacToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked <=> root.launch-at-login;
+                            active-color: Theme.brand-sapphire;
+                            toggled(v) => { root.launch-at-login-toggled(v); }
+                        }
+                    }
+                }
+
+                // Full-width Windows IME Switch Shortcut Row (macOS parity)
+                Rectangle {
+                    height: 36px;
+                    border-radius: 9px;
+                    background: Theme.tile-bg;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Windows 输入法切换键";
+                            color: Theme.text-primary;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 13px;
+                            background: Theme.dark ? #ffffff0a : #0f172a09;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+
+                                SegmentedChip {
+                                    label: "Win + Space";
+                                    selected: root.input-switch-shortcut-index == 0;
+                                    active-color: Theme.brand-sapphire;
+                                    clicked => {
+                                        root.input-switch-shortcut-index = 0;
+                                        root.input-switch-shortcut-changed(0);
+                                    }
+                                }
+                                SegmentedChip {
+                                    label: "Ctrl + Space";
+                                    selected: root.input-switch-shortcut-index == 1;
+                                    active-color: Theme.brand-sapphire;
+                                    clicked => {
+                                        root.input-switch-shortcut-index = 1;
+                                        root.input-switch-shortcut-changed(1);
+                                    }
+                                }
+                                SegmentedChip {
+                                    label: "Alt + Shift";
+                                    selected: root.input-switch-shortcut-index == 2;
+                                    active-color: Theme.brand-sapphire;
+                                    clicked => {
+                                        root.input-switch-shortcut-index = 2;
+                                        root.input-switch-shortcut-changed(2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 3: Local Displays & Real EDID Topology
         GlassCard {
             VerticalLayout {
                 padding: 13px;
@@ -1367,11 +1961,13 @@ export component SettingsPage inherits ScrollView {
                     icon-accent: Theme.capture-emerald;
 
                     StatusBadgePill {
+                        y: (parent.height - self.height) / 2;
                         text: "已就绪";
                         accent: Theme.capture-emerald;
                     }
 
                     TactilePillButton {
+                        y: (parent.height - self.height) / 2;
                         label: "刷新显示器";
                         variant: 3;
                         compact: true;
@@ -1384,7 +1980,7 @@ export component SettingsPage inherits ScrollView {
                     border-radius: 9px;
                     background: Theme.tile-bg;
                     border-width: 1px;
-                    border-color: disp.is-primary ? Theme.brand-sapphire.transparentize(0.65) : Theme.tile-border;
+                    border-color: disp.is-primary ? Theme.brand-sapphire.transparentize(0.68) : Theme.tile-border;
 
                     HorizontalLayout {
                         padding-left: 11px;
@@ -1433,7 +2029,7 @@ export component SettingsPage inherits ScrollView {
 
                         Text {
                             text: "实测 " + disp.physical-mm;
-                            color: Theme.brand-cyan;
+                            color: Theme.brand-sapphire;
                             font-family: "Consolas";
                             font-size: 11.5px;
                             font-weight: 600;
@@ -1444,158 +2040,7 @@ export component SettingsPage inherits ScrollView {
             }
         }
 
-        // Card 2: Core Control & Behavior (mirrors SettingsView.basicControlsCard)
-        GlassCard {
-            VerticalLayout {
-                padding: 13px;
-                spacing: 8px;
-
-                SectionHeader {
-                    title: "常用控制与行为";
-                    subtitle: "安全防卡死与系统托盘驻留选项";
-                    icon-commands: "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
-                    icon-accent: Theme.brand-sapphire;
-                }
-
-                // Emergency Exit & Toggle Hotkey Row
-                Rectangle {
-                    height: 36px;
-                    border-radius: 9px;
-                    background: Theme.tile-bg;
-
-                    HorizontalLayout {
-                        padding-left: 11px;
-                        padding-right: 11px;
-                        alignment: space-between;
-
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: "切换与紧急脱离";
-                                color: Theme.text-primary;
-                                font-size: 12px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            Keycap { y: (parent.height - self.height) / 2; label: "Ctrl"; }
-                            Keycap { y: (parent.height - self.height) / 2; label: "Alt"; }
-                            Keycap { y: (parent.height - self.height) / 2; label: "Tab"; }
-                            Text {
-                                text: "/";
-                                color: Theme.text-tertiary;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                            Keycap { y: (parent.height - self.height) / 2; label: "Esc"; }
-                            Keycap { y: (parent.height - self.height) / 2; label: "×3"; }
-                        }
-
-                        Text {
-                            text: "一键切换控制，或 2 秒内连按三次 Esc 立即返回电脑";
-                            color: Theme.text-secondary;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        height: 36px;
-                        border-radius: 9px;
-                        background: Theme.tile-bg;
-
-                        HorizontalLayout {
-                            padding-left: 11px;
-                            padding-right: 11px;
-                            alignment: space-between;
-
-                            Text {
-                                text: "滑过边缘自动进入对端（捕获本机键鼠）";
-                                color: Theme.text-primary;
-                                font-size: 11.5px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                            }
-                            MacToggleSwitch {
-                                y: (parent.height - self.height) / 2;
-                                checked <=> root.enable-edge-transition;
-                                active-color: Theme.capture-emerald;
-                                toggled(v) => { root.edge-transition-toggled(v); }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        height: 36px;
-                        border-radius: 9px;
-                        background: Theme.tile-bg;
-
-                        HorizontalLayout {
-                            padding-left: 11px;
-                            padding-right: 11px;
-                            alignment: space-between;
-
-                            Text {
-                                text: "关闭窗口时最小化至系统托盘";
-                                color: Theme.text-primary;
-                                font-size: 11.5px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                            }
-                            MacToggleSwitch {
-                                y: (parent.height - self.height) / 2;
-                                checked <=> root.minimize-on-close;
-                                active-color: Theme.brand-sapphire;
-                            }
-                        }
-                    }
-                }
-
-                // Launch at Windows Login Row
-                Rectangle {
-                    height: 36px;
-                    border-radius: 9px;
-                    background: Theme.tile-bg;
-
-                    HorizontalLayout {
-                        padding-left: 11px;
-                        padding-right: 11px;
-                        alignment: space-between;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: "开机自动启动（静默驻留系统托盘）";
-                                color: Theme.text-primary;
-                                font-size: 11.5px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "写入当前用户启动项，无需管理员权限";
-                                color: Theme.text-tertiary;
-                                font-size: 10.5px;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        MacToggleSwitch {
-                            y: (parent.height - self.height) / 2;
-                            checked <=> root.launch-at-login;
-                            active-color: Theme.brand-cyan;
-                            toggled(v) => { root.launch-at-login-toggled(v); }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Card 3: Diagnostics, Self-Test & Local-Time Run Log (mirrors SettingsView advanced log)
+        // Card 4: Diagnostics, Self-Test & Local-Time Run Log
         GlassCard {
             VerticalLayout {
                 padding: 13px;
@@ -1605,14 +2050,16 @@ export component SettingsPage inherits ScrollView {
                     title: "联调自检与运行日志";
                     subtitle: "共 " + root.log-count + " 条 · 零按键/零剪贴板内容落盘";
                     icon-commands: "M9 12l2 2 4-4 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z";
-                    icon-accent: Theme.brand-cyan;
+                    icon-accent: Theme.brand-sapphire;
 
                     if root.self-test-badge != "": StatusBadgePill {
+                        y: (parent.height - self.height) / 2;
                         text: root.self-test-badge;
                         accent: Theme.capture-emerald;
                     }
 
                     TactilePillButton {
+                        y: (parent.height - self.height) / 2;
                         label: root.is-self-testing ? "自检中…" : "本地回环自检";
                         variant: 0;
                         compact: true;
@@ -1621,6 +2068,7 @@ export component SettingsPage inherits ScrollView {
                     }
 
                     TactilePillButton {
+                        y: (parent.height - self.height) / 2;
                         label: root.did-copy-log ? "已复制 ✓" : "复制日志";
                         variant: root.did-copy-log ? 1 : 3;
                         compact: true;
@@ -1628,6 +2076,7 @@ export component SettingsPage inherits ScrollView {
                     }
 
                     TactilePillButton {
+                        y: (parent.height - self.height) / 2;
                         label: "清空";
                         variant: 3;
                         compact: true;
@@ -1635,6 +2084,7 @@ export component SettingsPage inherits ScrollView {
                     }
 
                     TactilePillButton {
+                        y: (parent.height - self.height) / 2;
                         label: "最小化到托盘";
                         variant: 3;
                         compact: true;
@@ -1645,7 +2095,7 @@ export component SettingsPage inherits ScrollView {
                 Rectangle {
                     height: 148px;
                     border-radius: 9px;
-                    background: Theme.dark ? #111520 : #f1f5f9;
+                    background: Theme.dark ? #111520 : #eef2f7;
                     border-width: 1px;
                     border-color: Theme.tile-border;
 

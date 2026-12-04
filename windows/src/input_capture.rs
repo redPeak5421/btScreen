@@ -523,6 +523,7 @@ pub type CaptureEventCallback = Box<dyn Fn(CapturedWinEvent) + Send + 'static>;
 /// `WM_QUIT`, unhooks both hooks, and joins the pump thread on `stop()` or `Drop`.
 pub struct Win32CaptureHandle {
     capturing: Arc<AtomicBool>,
+    triple_esc_enabled: Arc<AtomicBool>,
     pending_topology: SharedTopology,
     #[cfg(windows)]
     thread_id: u32,
@@ -547,11 +548,19 @@ impl Win32CaptureHandle {
         on_event: CaptureEventCallback,
     ) -> anyhow::Result<Self> {
         let capturing = Arc::new(AtomicBool::new(false));
+        let triple_esc_enabled = Arc::new(AtomicBool::new(true));
         let pending_topology: SharedTopology = Arc::new(Mutex::new(None));
 
         #[cfg(windows)]
         {
-            win32::start_capture_thread(displays, active_edges, on_event, capturing, pending_topology)
+            win32::start_capture_thread(
+                displays,
+                active_edges,
+                on_event,
+                capturing,
+                triple_esc_enabled,
+                pending_topology,
+            )
         }
 
         #[cfg(not(windows))]
@@ -559,10 +568,21 @@ impl Win32CaptureHandle {
             let _ = (displays, active_edges, on_event);
             Ok(Self {
                 capturing,
+                triple_esc_enabled,
                 pending_topology,
                 join_handle: None,
             })
         }
+    }
+
+    /// Enables or disables the triple-Escape (`Esc × 3`) emergency capture exit.
+    pub fn set_triple_esc_enabled(&self, enabled: bool) {
+        self.triple_esc_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Returns whether triple-Escape (`Esc × 3`) emergency exit is currently enabled.
+    pub fn is_triple_esc_enabled(&self) -> bool {
+        self.triple_esc_enabled.load(Ordering::SeqCst)
     }
 
     /// Switches between passive edge-monitoring mode (`false`) and active input capture mode (`true`).
@@ -647,6 +667,7 @@ mod win32 {
         mouse_hook: HHOOK,
         kbd_hook: HHOOK,
         capturing: Arc<AtomicBool>,
+        triple_esc_enabled: Arc<AtomicBool>,
         pending_topology: SharedTopology,
         was_capturing: bool,
         on_event: CaptureEventCallback,
@@ -899,15 +920,21 @@ mod win32 {
 
                 // Triple-Escape emergency release (2000ms window, matches VK_ESCAPE or HW scancode 0x01).
                 let is_esc = info.vkCode == VK_ESCAPE as u32 || (scancode == 0x01 && !extended);
-                if is_esc && ctx.triple_esc.on_escape(is_down, now_ms) {
-                    ctx.capturing.store(false, Ordering::SeqCst);
-                    ctx.was_capturing = false;
-                    ctx.kbd_tracker.reset();
-                    ctx.held_buttons = 0;
-                    ctx.anchor_pt = None;
-                    (ctx.on_event)(CapturedWinEvent::EmergencyExit);
-                    swallow = true;
-                    return;
+                if is_esc {
+                    if ctx.triple_esc_enabled.load(Ordering::Relaxed) {
+                        if ctx.triple_esc.on_escape(is_down, now_ms) {
+                            ctx.capturing.store(false, Ordering::SeqCst);
+                            ctx.was_capturing = false;
+                            ctx.kbd_tracker.reset();
+                            ctx.held_buttons = 0;
+                            ctx.anchor_pt = None;
+                            (ctx.on_event)(CapturedWinEvent::EmergencyExit);
+                            swallow = true;
+                            return;
+                        }
+                    } else {
+                        ctx.triple_esc.reset();
+                    }
                 }
 
                 if !capturing {
@@ -933,10 +960,12 @@ mod win32 {
         active_edges: Vec<ScreenEdge>,
         on_event: CaptureEventCallback,
         capturing: Arc<AtomicBool>,
+        triple_esc_enabled: Arc<AtomicBool>,
         pending_topology: SharedTopology,
     ) -> anyhow::Result<Win32CaptureHandle> {
         let (ready_tx, ready_rx) = sync_channel::<anyhow::Result<u32>>(1);
         let thread_capturing = Arc::clone(&capturing);
+        let thread_triple_esc = Arc::clone(&triple_esc_enabled);
         let thread_topology = Arc::clone(&pending_topology);
 
         let join_handle = std::thread::Builder::new()
@@ -984,6 +1013,7 @@ mod win32 {
                         mouse_hook,
                         kbd_hook,
                         capturing: thread_capturing,
+                        triple_esc_enabled: thread_triple_esc,
                         pending_topology: thread_topology,
                         was_capturing: false,
                         on_event,
@@ -1030,6 +1060,7 @@ mod win32 {
 
         Ok(Win32CaptureHandle {
             capturing,
+            triple_esc_enabled,
             pending_topology,
             thread_id,
             join_handle: Some(join_handle),
@@ -1218,5 +1249,21 @@ mod tests {
         assert!(!esc.on_escape(false, 980));
         // 1700ms after first press (< 2000ms) -> triggers cleanly!
         assert!(esc.on_escape(true, 1800));
+    }
+
+    #[test]
+    fn capture_handle_toggles_triple_esc_flag_cleanly() {
+        let mut handle = Win32CaptureHandle::start(
+            vec![sample_primary_display()],
+            ScreenEdge::Right,
+            Box::new(|_| {}),
+        )
+        .expect("start capture handle");
+        assert!(handle.is_triple_esc_enabled());
+        handle.set_triple_esc_enabled(false);
+        assert!(!handle.is_triple_esc_enabled());
+        handle.set_triple_esc_enabled(true);
+        assert!(handle.is_triple_esc_enabled());
+        handle.stop();
     }
 }

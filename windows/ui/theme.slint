@@ -33,21 +33,22 @@ export global Theme {
     out property <color> warning-amber: #f0991a;
     out property <color> danger-coral: #e6454d;
     out property <color> neutral-slate: #7a8799;
+    out property <color> neutral-pill: dark ? #94a3b8 : #526074;
 
     // Gradients
     out property <brush> brand-gradient: @linear-gradient(135deg, #2470f5 0%, #0db8eb 100%);
     out property <brush> capture-gradient: @linear-gradient(135deg, #14c280 0%, #0aa3ad 100%);
     out property <brush> danger-gradient: @linear-gradient(135deg, #e6454d 0%, #cc3342 100%);
 
-    // Window & surface hierarchy (Light / Dark macOS appearance)
-    out property <color> window-bg: dark ? #161922 : #f3f5f9;
-    out property <color> sidebar-bg: dark ? #1c202b : #ebeff6;
-    out property <color> sidebar-divider: dark ? #2a3040 : #dbe2ee;
-    out property <color> card-bg: dark ? #212633 : #ffffff;
-    out property <color> card-border: dark ? #ffffff1a : #0f172a14;
-    out property <color> card-shadow: dark ? #00000044 : #0f172a10;
-    out property <color> tile-bg: dark ? #ffffff0a : #0f172a09;
-    out property <color> tile-hover: dark ? #ffffff14 : #0f172a12;
+    // Window & surface hierarchy (unified with Win32 DWM titlebar colors)
+    out property <color> window-bg: dark ? #161922 : #f4f6fa;
+    out property <color> sidebar-bg: dark ? #161922 : #f4f6fa;
+    out property <color> sidebar-divider: dark ? #272d3d : #e2e8f0;
+    out property <color> card-bg: dark ? #202532 : #ffffff;
+    out property <color> card-border: dark ? #ffffff18 : #0f172a12;
+    out property <color> card-shadow: dark ? #00000040 : #0f172a0d;
+    out property <color> tile-bg: dark ? #ffffff0a : #0f172a08;
+    out property <color> tile-hover: dark ? #ffffff14 : #0f172a10;
     out property <color> tile-border: dark ? #ffffff14 : #0f172a12;
     out property <color> input-bg: dark ? #161a24 : #ffffff;
     out property <color> input-border: dark ? #333c50 : #cbd5e1;
@@ -122,9 +123,9 @@ export component StatusBadgePill inherits Rectangle {
 
     height: 22px;
     border-radius: 11px;
-    background: accent.transparentize(0.87);
+    background: accent.transparentize(0.90);
     border-width: 1px;
-    border-color: accent.transparentize(0.72);
+    border-color: accent.transparentize(0.78);
 
     HorizontalLayout {
         padding-left: 8px;
@@ -159,7 +160,7 @@ export component SectionHeader inherits HorizontalLayout {
 
     alignment: space-between;
     spacing: 8px;
-    height: 24px;
+    height: 26px;
 
     HorizontalLayout {
         spacing: 8px;
@@ -347,8 +348,8 @@ export component SidebarRow inherits Rectangle {
     height: 34px;
     border-radius: 8px;
     background: selected
-        ? Theme.brand-sapphire.transparentize(0.86)
-        : (touch.has-hover ? (Theme.dark ? #ffffff0c : #0f172a0b) : transparent);
+        ? Theme.brand-sapphire.transparentize(0.88)
+        : (touch.has-hover ? (Theme.dark ? #ffffff0c : #0f172a0a) : transparent);
 
     HorizontalLayout {
         padding-left: 10px;

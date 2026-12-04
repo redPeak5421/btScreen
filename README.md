@@ -5,7 +5,7 @@
 - **iOS / iPadOS 零客户端安装**：iPhone / iPad 直接在「设置 › 蓝牙」连接本机即可使用，双模兼容有 / 无同一 Apple ID。
 - **Windows 双轨接入（免装蓝牙 + 局域网毫秒级双向助手）**：
   - **纯蓝牙免安装模式**：办公电脑无需安装任何程序，系统蓝牙直接配对即用，支持锁屏界面输入密码与 Mac 快捷键自动转换。
-  - **Windows 桌面版安装包（`btScreen-Setup-<ver>-windows-x64.exe`）**：标准 Inno Setup 6 安装向导（支持自定义安装路径、免 UAC 当前用户默认安装、系统托盘开机自启、升级自动平滑关闭旧进程与系统设置标准卸载）；内置 **Windows 原生 WinRT BLE HID (`0x1812`)** 直连控制 iPhone / iPad / Android 手机（自动将 `Ctrl+A/C/V/X/Z/Y` 映射为 iOS `⌘` 快捷键，支持边缘滑入、回滑返回、`Ctrl+Alt+Tab` 秒切与 `Esc × 3` 紧急退出），以及 **Win ↔ Win / Win ↔ Mac** 加密局域网通道（**X25519 + HKDF-SHA256 + HMAC-SHA256 + ChaCha20-Poly1305**），提供 **1–2ms / 120Hz** 零漂移互控、真实 EDID 多屏画板、双向剪贴板与 SHA-256 文件直传。
+  - **Windows 桌面版安装包（`btScreen-Setup-<ver>-windows-x64.exe`）**：标准 Inno Setup 6 安装向导（支持自定义安装路径、免 UAC 当前用户默认安装、系统托盘开机自启、升级自动平滑关闭旧进程与系统设置标准卸载）；内置 **Windows 原生 WinRT BLE HID (`0x1812`)** 直连控制 iPhone / iPad / Android 手机（按平台自动区分 iOS/macOS `Ctrl → ⌘` 与 Android/Windows 原生 `Ctrl` 快捷键，支持顶部控制胶囊 HUD、后台安全隐藏光标、边缘滑入/回滑返回、`Ctrl+Alt+Tab` 秒切与 `Esc × 3` 紧急退出），以及 **Win ↔ Win / Win ↔ Mac** 加密局域网通道（**X25519 + HKDF-SHA256 + HMAC-SHA256 + ChaCha20-Poly1305**），提供 **1–2ms / 120Hz** 零漂移互控、自动识别对端系统与蓝牙预制尺寸的多屏画板、可实时开关的局域网对等服务、本地配置持久化、应用内 GitHub Releases 更新器（支持 Release / Pre-release 通道 + SHA-256 校验）、双向剪贴板与 SHA-256 文件直传。
 - **隐私安全**：零遥测上报、零按键与剪贴板内容落盘；局域网通信强制双向认证与流式 AEAD 加密；应用内升级直连 GitHub Releases 并强制校验统一 `SHA256SUMS.txt` 与 macOS 代码签名。
 
 ---
@@ -73,8 +73,8 @@ btScreen/
 │   └── Tests/                  # Swift 单元测试 + protocol/test_vectors.json 跨端一致性测试
 ├── windows/                    # Windows 10/11 原生桌面 GUI 对等端（Slint Fluent + Win32 托盘，单文件 btScreen-WinAgent.exe）
 │   ├── Cargo.toml
-│   ├── ui/app.slint            # Windows 11 Fluent 风格主界面（真实比例多屏画板、局域网/蓝牙设备列表、本机配对服务、一键自检）
-│   └── src/                    # main (GUI) / peer_server / bluetooth_enum / protocol / crypto / scancode / display_edid / input_inject / input_capture / clipboard / drag_drop / discovery / session / tray
+│   ├── ui/                     # Slint 主界面（统一 DWM 标题栏深浅色风格、自动匹配多屏画板、软件更新与行为设置）
+│   └── src/                    # main (GUI) / device_profile / settings / updater / window_chrome / capture_hud / peer_server / ble_hid_peripheral / bluetooth_enum / protocol / crypto / scancode / display_edid / input_inject / input_capture / clipboard / drag_drop / discovery / session / tray
 ├── protocol/                   # 跨端唯一协议真相源
 │   ├── wire_v1.md              # Wire Protocol v1 二进制帧与 X25519+ChaCha20-Poly1305 握手规范
 │   └── test_vectors.json       # Swift 与 Rust 共同通过的确定性加密/帧/扫描码黄金测试向量

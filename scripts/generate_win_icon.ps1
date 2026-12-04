@@ -4,7 +4,8 @@
 # emerald AssistiveTouch dot, frosted minimalist keyboard silhouette, and Bluetooth rune.
 
 param(
-    [string]$OutputPath = ""
+    [string]$OutputPath = "",
+    [string]$PngOutputPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,8 +17,15 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 }
 
 $ParentDir = Split-Path -Parent $OutputPath
+if ([string]::IsNullOrWhiteSpace($PngOutputPath)) {
+    $PngOutputPath = Join-Path $ParentDir "btScreen-64.png"
+}
 if (-not (Test-Path $ParentDir)) {
     New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
+}
+$PngParentDir = Split-Path -Parent $PngOutputPath
+if (-not (Test-Path $PngParentDir)) {
+    New-Item -ItemType Directory -Path $PngParentDir -Force | Out-Null
 }
 
 Add-Type -AssemblyName System.Drawing
@@ -185,7 +193,11 @@ foreach ($sz in $sizes) {
 
     $ms = New-Object System.IO.MemoryStream
     $resized.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $pngFrames.Add($ms.ToArray())
+    $pngBytes = $ms.ToArray()
+    $pngFrames.Add($pngBytes)
+    if ($sz -eq 64) {
+        [System.IO.File]::WriteAllBytes($PngOutputPath, $pngBytes)
+    }
     $ms.Dispose()
     $resized.Dispose()
 }
@@ -225,4 +237,6 @@ try {
 }
 
 $kb = [Math]::Round((Get-Item $OutputPath).Length / 1KB, 1)
+$pngKb = [Math]::Round((Get-Item $PngOutputPath).Length / 1KB, 1)
 Write-Host "Generated Windows icon: $OutputPath ($kb KB, sizes: $($sizes -join ', '))"
+Write-Host "Generated Windows PNG icon: $PngOutputPath ($pngKb KB, 64x64)"

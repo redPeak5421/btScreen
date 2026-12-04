@@ -179,6 +179,7 @@ pub fn split_pointer_reports(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BleHidEvent {
     AdapterStatus {
+        available: bool,
         low_energy: bool,
         peripheral_role: bool,
     },
@@ -188,6 +189,8 @@ pub enum BleHidEvent {
         has_mouse: bool,
         has_keyboard: bool,
         has_consumer: bool,
+        device_name: Option<String>,
+        appearance: Option<u16>,
     },
     Error(String),
     StatusLog(String),
@@ -365,7 +368,7 @@ mod winrt_impl {
         GattLocalDescriptorParameters, GattProtectionLevel, GattReadRequestedEventArgs,
         GattServiceProvider, GattServiceProviderAdvertisingParameters, GattWriteRequestedEventArgs,
     };
-    use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
+    use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError, BluetoothLEDevice};
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -629,19 +632,98 @@ mod winrt_impl {
         let _ = characteristic.WriteRequested(&handler);
     }
 
+    fn probe_adapter_status() -> (bool, bool, bool) {
+        let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
+            return (false, false, false);
+        };
+        match op.get() {
+            Ok(adapter) => {
+                let is_le = adapter.IsLowEnergySupported().unwrap_or(false);
+                let is_periph = adapter.IsPeripheralRoleSupported().unwrap_or(false);
+                (true, is_le, is_periph)
+            }
+            Err(_) => (false, false, false),
+        }
+    }
+
+    fn inspect_first_subscribed_client(
+        chars: &[&GattLocalCharacteristic],
+    ) -> (Option<String>, Option<u16>) {
+        for ch in chars {
+            let Ok(clients) = ch.SubscribedClients() else {
+                continue;
+            };
+            if clients.Size().unwrap_or(0) == 0 {
+                continue;
+            }
+            let Ok(client) = clients.GetAt(0) else {
+                continue;
+            };
+            let Ok(session) = client.Session() else {
+                continue;
+            };
+            let Ok(dev_id) = session.DeviceId() else {
+                continue;
+            };
+            let Ok(id_str) = dev_id.Id() else {
+                continue;
+            };
+            let Ok(op) = BluetoothLEDevice::FromIdAsync(&id_str) else {
+                continue;
+            };
+            let Ok(le_dev) = op.get() else {
+                continue;
+            };
+            let name = le_dev
+                .Name()
+                .ok()
+                .map(|s| s.to_string().trim().to_string())
+                .filter(|s| !s.is_empty());
+            let appearance = le_dev
+                .Appearance()
+                .ok()
+                .and_then(|a| a.RawValue().ok())
+                .filter(|&v| v != 0);
+            if name.is_some() || appearance.is_some() {
+                return (name, appearance);
+            }
+        }
+        (None, None)
+    }
+
     fn start_gatt_server(
         on_event: &Arc<dyn Fn(BleHidEvent) + Send + Sync + 'static>,
     ) -> Result<ActiveGattServer, String> {
-        let adapter_op = BluetoothAdapter::GetDefaultAsync()
-            .map_err(|e| format!("查询 Windows 蓝牙适配器失败: {e}"))?;
-        let adapter = adapter_op.get().map_err(|_| {
-            "未检测到可用蓝牙适配器，无法开启 BLE 手机直连（局域网 Win ↔ Win/Mac 模式仍可正常使用）"
-                .to_string()
-        })?;
+        let adapter_op = match BluetoothAdapter::GetDefaultAsync() {
+            Ok(op) => op,
+            Err(e) => {
+                on_event(BleHidEvent::AdapterStatus {
+                    available: false,
+                    low_energy: false,
+                    peripheral_role: false,
+                });
+                return Err(format!("查询 Windows 蓝牙适配器失败: {e}"));
+            }
+        };
+        let adapter = match adapter_op.get() {
+            Ok(a) => a,
+            Err(_) => {
+                on_event(BleHidEvent::AdapterStatus {
+                    available: false,
+                    low_energy: false,
+                    peripheral_role: false,
+                });
+                return Err(
+                    "未检测到可用蓝牙适配器，无法开启 BLE 手机直连（局域网 Win ↔ Win/Mac 模式仍可正常使用）"
+                        .to_string(),
+                );
+            }
+        };
 
         let is_le = adapter.IsLowEnergySupported().unwrap_or(false);
         let is_periph = adapter.IsPeripheralRoleSupported().unwrap_or(false);
         on_event(BleHidEvent::AdapterStatus {
+            available: true,
             low_energy: is_le,
             peripheral_role: is_periph,
         });
@@ -1029,11 +1111,19 @@ mod winrt_impl {
                     }
                 }
 
+                let (device_name, appearance) = if connected_count > 0 {
+                    inspect_first_subscribed_client(&[&m_c, &bm_c, &k_c, &bk_c, &c_c])
+                } else {
+                    (None, None)
+                };
+
                 ev(BleHidEvent::ClientStatus {
                     connected_count,
                     has_mouse,
                     has_keyboard,
                     has_consumer,
+                    device_name,
+                    appearance,
                 });
             })
         };
@@ -1085,6 +1175,15 @@ mod winrt_impl {
         let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
         let mut active: Option<ActiveGattServer> = None;
 
+        // Proactively probe BLE adapter capabilities at worker startup so the GUI
+        // immediately knows whether BLE peripheral mode is supported without showing errors.
+        let (available, low_energy, peripheral_role) = probe_adapter_status();
+        on_event(BleHidEvent::AdapterStatus {
+            available,
+            low_energy,
+            peripheral_role,
+        });
+
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 BleCommand::StartAdvertising => {
@@ -1097,6 +1196,17 @@ mod winrt_impl {
                     match start_gatt_server(&on_event) {
                         Ok(server) => {
                             let (cnt, hm, hk, hc) = server.has_any_subscribers();
+                            let (device_name, appearance) = if cnt > 0 {
+                                inspect_first_subscribed_client(&[
+                                    &server.mouse_input,
+                                    &server.boot_mouse_input,
+                                    &server.keyboard_input,
+                                    &server.boot_keyboard_input,
+                                    &server.consumer_input,
+                                ])
+                            } else {
+                                (None, None)
+                            };
                             active = Some(server);
                             on_event(BleHidEvent::AdvertisingChanged(true));
                             on_event(BleHidEvent::StatusLog(
@@ -1108,6 +1218,8 @@ mod winrt_impl {
                                     has_mouse: hm,
                                     has_keyboard: hk,
                                     has_consumer: hc,
+                                    device_name,
+                                    appearance,
                                 });
                             }
                         }
@@ -1129,6 +1241,8 @@ mod winrt_impl {
                         has_mouse: false,
                         has_keyboard: false,
                         has_consumer: false,
+                        device_name: None,
+                        appearance: None,
                     });
                     on_event(BleHidEvent::AdvertisingChanged(false));
                     on_event(BleHidEvent::StatusLog("已暂停蓝牙 BLE HID 外设广播".to_string()));
@@ -1324,5 +1438,19 @@ mod tests {
         // Plain Shift + A stays untouched
         let plain = KeyboardReport::new(HID_MOD_LEFT_SHIFT, [0x04, 0, 0, 0, 0, 0]);
         assert_eq!(translate_keyboard_for_ios(plain), plain);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_proactively_emits_adapter_status_on_startup() {
+        let (tx, rx) = mpsc::channel();
+        let mut handle = BleHidPeripheralHandle::spawn(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }));
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected proactive AdapterStatus on worker startup");
+        assert!(matches!(ev, BleHidEvent::AdapterStatus { .. }));
+        handle.shutdown();
     }
 }

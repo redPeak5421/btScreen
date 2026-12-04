@@ -41,15 +41,28 @@ impl BluetoothDeviceCategory {
     }
 }
 
+/// Extracts the 6-bit Minor Device Class (`bits 7..2`) from a Bluetooth Class of Device (CoD).
+pub const fn minor_class_of_device(cod: u32) -> u32 {
+    (cod >> 2) & 0x3F
+}
+
 /// Snapshot of a paired or remembered Windows Bluetooth device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsBluetoothDevice {
     pub name: String,
     pub address: String,
     pub category: BluetoothDeviceCategory,
+    pub class_of_device: u32,
     pub connected: bool,
     pub remembered: bool,
     pub authenticated: bool,
+}
+
+impl WindowsBluetoothDevice {
+    /// Returns the 6-bit Bluetooth Minor Device Class (`bits 7..2`) of this device.
+    pub const fn minor_device_class(&self) -> u32 {
+        minor_class_of_device(self.class_of_device)
+    }
 }
 
 impl fmt::Display for WindowsBluetoothDevice {
@@ -217,6 +230,7 @@ mod win32 {
                 name,
                 address,
                 category,
+                class_of_device: info.ul_class_of_device,
                 connected: info.f_connected != 0,
                 remembered: info.f_remembered != 0,
                 authenticated: info.f_authenticated != 0,
@@ -278,5 +292,26 @@ mod tests {
             BluetoothDeviceCategory::from_class_of_device(0x240404),
             BluetoothDeviceCategory::Audio
         );
+    }
+
+    #[test]
+    fn class_of_device_decodes_minor_device_class() {
+        // Desktop workstation: major=0x01, minor=0x01 (0x000104)
+        assert_eq!(minor_class_of_device(0x000104), 0x01);
+        // Laptop: major=0x01, minor=0x03 (0x00010C)
+        assert_eq!(minor_class_of_device(0x00010C), 0x03);
+        // Handheld PC/PDA: major=0x01, minor=0x04 (0x000110)
+        assert_eq!(minor_class_of_device(0x000110), 0x04);
+        // Smartphone: major=0x02, minor=0x03 (0x5A020C)
+        let phone = WindowsBluetoothDevice {
+            name: "iPhone".to_string(),
+            address: "AA:BB:CC:DD:EE:FF".to_string(),
+            category: BluetoothDeviceCategory::Phone,
+            class_of_device: 0x5A020C,
+            connected: true,
+            remembered: true,
+            authenticated: true,
+        };
+        assert_eq!(phone.minor_device_class(), 0x03);
     }
 }

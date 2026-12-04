@@ -1,5 +1,5 @@
 import {
-    Theme, DeviceRowItem, DisplayRowItem, VectorIcon, SidebarRow, TactilePillButton
+    Theme, DeviceRowItem, DisplayRowItem, SidebarRow, TactilePillButton
 } from "theme.slint";
 import { ConnectionPage, FileTransferPage, GuidePage, SettingsPage } from "pages.slint";
 
@@ -8,6 +8,7 @@ export { DeviceRowItem, DisplayRowItem }
 // 1:1 recreation of macos/Sources/btScreenApp/MainDashboardView.swift
 export component MainWindow inherits Window {
     title: "btScreen — 跨屏键鼠与无感互传";
+    icon: @image-url("../assets/btScreen-64.png");
     preferred-width: 960px;
     preferred-height: 670px;
     min-width: 860px;
@@ -15,10 +16,15 @@ export component MainWindow inherits Window {
     default-font-family: "Microsoft YaHei UI";
     background: Theme.window-bg;
 
+    // Exposed theme state for Win32 DWM titlebar synchronization
+    out property <bool> is-dark-theme: Theme.dark;
+
     // Active sidebar tab: 0=设备连接, 1=文件互传, 2=连接指南, 3=设置
     in-out property <int> selected-section: 0;
+    in-out property <string> app-version: "1.4.0";
 
-    // Live connection & server state
+    // Hardware capability & live connection state
+    in property <bool> has-ble-adapter: true;
     in-out property <int> status-kind: 0; // 0=ready, 1=connecting, 2=connected, 3=error
     in-out property <string> status-badge: "服务就绪";
     in-out property <string> sidebar-status-title: "本机服务就绪";
@@ -36,18 +42,37 @@ export component MainWindow inherits Window {
     in-out property <bool> did-copy-log: false;
 
     // Local peer server
+    in-out property <bool> enable-lan-server: true;
     in-out property <string> local-endpoint: "初始化中…";
     in-out property <string> local-port-text: "58221";
     in-out property <string> local-pairing-code-formatted: "--- ---";
 
-    // Outbound connect form & preferences
+    // Outbound connect form & control preferences
     in-out property <string> host-input: "";
     in-out property <string> pairing-code-input: "";
     in-out property <bool> enable-edge-transition: true;
     in-out property <bool> minimize-on-close: true;
+    in-out property <bool> show-floating-hud: true;
+    in-out property <bool> lock-cursor-while-capturing: true;
+    in-out property <bool> enable-triple-esc: true;
+    in-out property <bool> enable-shortcut-mapping: true;
+    in-out property <bool> auto-check-updates: true;
     in-out property <bool> launch-at-login: false;
+    in-out property <int> input-switch-shortcut-index: 0; // 0=Win+Space, 1=Ctrl+Space, 2=Alt+Shift
 
-    // Multi-screen blueprint canvas properties
+    // Software updater state
+    in-out property <int> update-channel-index: 0; // 0=Release, 1=Prerelease
+    in-out property <int> update-status-kind: 0;   // 0=idle/checking, 1=up-to-date, 2=update-available, 3=error
+    in-out property <bool> is-checking-update: false;
+    in-out property <bool> is-downloading-update: false;
+    in-out property <bool> update-is-prerelease: false;
+    in-out property <string> update-available-version: "";
+    in-out property <string> update-status-text: "";
+    in-out property <string> update-asset-size: "";
+    in-out property <string> update-release-notes: "";
+    in-out property <string> update-download-label: "";
+
+    // Multi-screen blueprint canvas properties (auto-detected platform & scale)
     in-out property <string> local-display-name: "Windows";
     in-out property <string> local-display-spec: "";
     in-out property <string> local-display-edid: "";
@@ -57,10 +82,10 @@ export component MainWindow inherits Window {
     in-out property <float> local-cursor-u: 0.72;
     in-out property <float> local-cursor-v: 0.48;
 
-    in-out property <string> remote-peer-name: "待连接对端";
-    in-out property <int> remote-os-kind: 0;
-    in-out property <int> remote-preset-index: 1;
-    in-out property <string> remote-size-label: "16\"";
+    in-out property <string> remote-peer-name: "待连接设备";
+    in-out property <int> remote-os-kind: 0; // 0=Placeholder, 1=Windows, 2=macOS, 3=iOS, 4=Android
+    in-out property <bool> remote-is-tablet: false;
+    in-out property <string> remote-model-label: "连接后自动匹配";
     in-out property <length> remote-tile-w: 132px;
     in-out property <length> remote-tile-h: 82px;
     in-out property <int> peer-edge-index: 1;
@@ -98,25 +123,37 @@ export component MainWindow inherits Window {
     callback copy-logs-clicked();
     callback clear-logs-clicked();
     callback edge-changed(int);
-    callback remote-os-changed(int);
-    callback remote-preset-changed(int);
     callback edge-transition-toggled(bool);
+    callback minimize-on-close-toggled(bool);
+    callback show-floating-hud-toggled(bool);
+    callback lock-cursor-toggled(bool);
+    callback triple-esc-toggled(bool);
+    callback shortcut-mapping-toggled(bool);
+    callback lan-server-toggled(bool);
+    callback auto-check-updates-toggled(bool);
     callback launch-at-login-toggled(bool);
+    callback input-switch-shortcut-changed(int);
+    callback update-channel-changed(int);
+    callback check-updates-clicked();
+    callback switch-to-pre-and-check-clicked();
+    callback download-update-clicked();
+    callback open-release-page-clicked();
     callback canvas-drag-to(length, length, length, length);
 
-    property <color> status-dot-color: is-capturing
+    // Calm sidebar status dot (sapphire ready, emerald connected/capturing — never red for missing BT hardware)
+    property <color> status-dot-color: (is-capturing || is-connected || is-ble-connected)
         ? Theme.capture-emerald
-        : (status-kind == 2
-            ? Theme.brand-sapphire
-            : (status-kind == 1
-                ? Theme.brand-cyan
-                : (status-kind == 3 ? Theme.danger-coral : Theme.brand-cyan)));
+        : (status-kind == 1
+            ? Theme.brand-cyan
+            : (status-kind == 3 && has-ble-adapter
+                ? Theme.danger-coral
+                : Theme.brand-sapphire));
 
     HorizontalLayout {
         spacing: 0px;
 
         // ====================================================================
-        // LEFT SIDEBAR (172px, mirrors MainDashboardView.sidebarContent)
+        // LEFT SIDEBAR (172px, seamlessly unified with window-bg & titlebar)
         // ====================================================================
         Rectangle {
             width: 172px;
@@ -134,24 +171,12 @@ export component MainWindow inherits Window {
                     spacing: 10px;
                     alignment: start;
 
-                    Rectangle {
+                    Image {
                         width: 30px;
                         height: 30px;
-                        border-radius: 8px;
-                        background: root.is-capturing ? Theme.capture-gradient : Theme.brand-gradient;
-                        drop-shadow-blur: 6px;
-                        drop-shadow-offset-y: 1px;
-                        drop-shadow-color: #2470f540;
-
-                        VectorIcon {
-                            width: 16px;
-                            height: 16px;
-                            x: 7px;
-                            y: 7px;
-                            commands: "M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M7 14h10";
-                            icon-color: #ffffff;
-                            icon-stroke-width: 1.9px;
-                        }
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/btScreen-64.png");
+                        image-fit: contain;
                     }
 
                     VerticalLayout {
@@ -165,7 +190,7 @@ export component MainWindow inherits Window {
                             font-weight: 700;
                         }
                         Text {
-                            text: "v1.4.0 · Windows";
+                            text: "v" + root.app-version + " · Windows";
                             color: Theme.text-secondary;
                             font-size: 10.5px;
                         }
@@ -184,7 +209,7 @@ export component MainWindow inherits Window {
                         title: "设备连接";
                         icon-commands: "M5 12.55a11 11 0 0 1 14.08 0 M8.53 16.11a6 6 0 0 1 6.95 0 M12 20h.01";
                         selected: root.selected-section == 0;
-                        show-badge: root.is-connected || root.is-capturing;
+                        show-badge: root.is-connected || root.is-ble-connected || root.is-capturing;
                         badge-color: root.is-capturing ? Theme.capture-emerald : Theme.brand-sapphire;
                         clicked => { root.selected-section = 0; }
                     }
@@ -207,8 +232,10 @@ export component MainWindow inherits Window {
                         title: "设置";
                         icon-commands: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
                         selected: root.selected-section == 3;
-                        show-badge: root.self-test-badge != "";
-                        badge-color: Theme.capture-emerald;
+                        show-badge: root.update-status-kind == 2 || root.self-test-badge != "";
+                        badge-color: root.update-status-kind == 2
+                            ? (root.update-is-prerelease ? Theme.warning-amber : Theme.capture-emerald)
+                            : Theme.capture-emerald;
                         clicked => { root.selected-section = 3; }
                     }
                 }
@@ -216,25 +243,22 @@ export component MainWindow inherits Window {
                 // Spacer
                 Rectangle { vertical-stretch: 1; }
 
-                // Sidebar Bottom Live Status Chip (mirrors sidebarLiveStatusChip)
+                // Calm Integrated Sidebar Bottom Status Container
                 VerticalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
 
                     Rectangle {
                         border-radius: 10px;
-                        background: Theme.card-bg;
+                        background: Theme.tile-bg;
                         border-width: 1px;
                         border-color: root.is-capturing
                             ? Theme.capture-emerald.transparentize(0.55)
-                            : Theme.card-border;
-                        drop-shadow-blur: 6px;
-                        drop-shadow-offset-y: 1px;
-                        drop-shadow-color: Theme.card-shadow;
+                            : Theme.tile-border;
 
                         VerticalLayout {
                             padding: 10px;
-                            spacing: 8px;
+                            spacing: 7px;
 
                             HorizontalLayout {
                                 spacing: 7px;
@@ -245,7 +269,7 @@ export component MainWindow inherits Window {
                                     height: 12px;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 6px;
-                                    background: root.status-dot-color.transparentize(0.75);
+                                    background: root.status-dot-color.transparentize(0.80);
 
                                     Rectangle {
                                         width: 6.5px;
@@ -258,6 +282,7 @@ export component MainWindow inherits Window {
                                 }
 
                                 Text {
+                                    horizontal-stretch: 1;
                                     text: root.sidebar-status-title;
                                     color: Theme.text-primary;
                                     font-size: 11.5px;
@@ -267,15 +292,20 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            TactilePillButton {
+                            if !root.is-connected && !root.is-ble-connected && !root.has-ble-adapter: Text {
+                                text: root.enable-lan-server ? "局域网互控就绪" : "局域网服务已暂停";
+                                color: Theme.text-secondary;
+                                font-size: 10.5px;
+                                overflow: elide;
+                            }
+
+                            if root.is-connected || root.is-ble-connected || root.has-ble-adapter: TactilePillButton {
                                 label: root.is-ble-connected
                                     ? (root.is-capturing ? "返回电脑" : "开始控制手机")
                                     : (root.is-connected
                                         ? "断开连接"
                                         : (root.is-ble-advertising ? "暂停蓝牙广播" : "开启手机蓝牙"));
-                                variant: root.is-ble-connected
-                                    ? (root.is-capturing ? 2 : 1)
-                                    : (root.is-connected ? 2 : (root.is-ble-advertising ? 3 : 0));
+                                variant: 3;
                                 compact: true;
                                 clicked => {
                                     if (root.is-ble-connected) {
@@ -293,14 +323,14 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Hairline Vertical Divider
+        // Crisp 1px Hairline Vertical Divider
         Rectangle {
             width: 1px;
             background: Theme.sidebar-divider;
         }
 
         // ====================================================================
-        // RIGHT DETAIL ROUTER (mirrors MainDashboardView.detailContent)
+        // RIGHT DETAIL ROUTER
         // ====================================================================
         Rectangle {
             horizontal-stretch: 1;
@@ -313,12 +343,14 @@ export component MainWindow inherits Window {
                 status-badge: root.status-badge;
                 hero-headline: root.hero-headline;
                 hero-subtitle: root.hero-subtitle;
+                has-ble-adapter: root.has-ble-adapter;
                 is-connected: root.is-connected;
                 is-connecting: root.is-connecting;
                 is-capturing: root.is-capturing;
                 is-scanning: root.is-scanning;
                 is-ble-advertising: root.is-ble-advertising;
                 is-ble-connected: root.is-ble-connected;
+                enable-lan-server <=> root.enable-lan-server;
                 local-endpoint: root.local-endpoint;
                 local-port-text: root.local-port-text;
                 local-pairing-code-formatted: root.local-pairing-code-formatted;
@@ -336,8 +368,8 @@ export component MainWindow inherits Window {
                 local-cursor-v: root.local-cursor-v;
                 remote-peer-name: root.remote-peer-name;
                 remote-os-kind: root.remote-os-kind;
-                remote-preset-index: root.remote-preset-index;
-                remote-size-label: root.remote-size-label;
+                remote-is-tablet: root.remote-is-tablet;
+                remote-model-label: root.remote-model-label;
                 remote-tile-w: root.remote-tile-w;
                 remote-tile-h: root.remote-tile-h;
                 peer-edge-index <=> root.peer-edge-index;
@@ -354,13 +386,12 @@ export component MainWindow inherits Window {
                 toggle-ble-capture-clicked => { root.toggle-ble-capture-clicked(); }
                 copy-code-clicked => { root.copy-code-clicked(); }
                 refresh-code-clicked => { root.refresh-code-clicked(); }
+                lan-server-toggled(v) => { root.lan-server-toggled(v); }
                 open-guide-clicked => { root.selected-section = 2; }
                 open-downloads-clicked => { root.open-downloads-clicked(); }
                 filter-changed(i) => { root.filter-changed(i); }
                 select-device(k, n, e, l) => { root.select-device(k, n, e, l); }
                 edge-changed(e) => { root.edge-changed(e); }
-                remote-os-changed(o) => { root.remote-os-changed(o); }
-                remote-preset-changed(p) => { root.remote-preset-changed(p); }
                 edge-transition-toggled(v) => { root.edge-transition-toggled(v); }
                 canvas-drag-to(mx, my, cw, ch) => { root.canvas-drag-to(mx, my, cw, ch); }
             }
@@ -394,10 +425,28 @@ export component MainWindow inherits Window {
             if root.selected-section == 3: SettingsPage {
                 width: parent.width;
                 height: parent.height;
+                app-version: root.app-version;
                 local-displays: root.local-displays;
                 enable-edge-transition <=> root.enable-edge-transition;
                 minimize-on-close <=> root.minimize-on-close;
+                show-floating-hud <=> root.show-floating-hud;
+                lock-cursor-while-capturing <=> root.lock-cursor-while-capturing;
+                enable-triple-esc <=> root.enable-triple-esc;
+                enable-shortcut-mapping <=> root.enable-shortcut-mapping;
+                enable-lan-server <=> root.enable-lan-server;
+                auto-check-updates <=> root.auto-check-updates;
                 launch-at-login <=> root.launch-at-login;
+                input-switch-shortcut-index <=> root.input-switch-shortcut-index;
+                update-channel-index <=> root.update-channel-index;
+                update-status-kind: root.update-status-kind;
+                is-checking-update: root.is-checking-update;
+                is-downloading-update: root.is-downloading-update;
+                update-is-prerelease: root.update-is-prerelease;
+                update-available-version: root.update-available-version;
+                update-status-text: root.update-status-text;
+                update-asset-size: root.update-asset-size;
+                update-release-notes: root.update-release-notes;
+                update-download-label: root.update-download-label;
                 is-connected: root.is-connected;
                 is-self-testing: root.is-self-testing;
                 self-test-badge: root.self-test-badge;
@@ -406,7 +455,20 @@ export component MainWindow inherits Window {
                 log-count: root.log-count;
                 refresh-displays-clicked => { root.refresh-displays-clicked(); }
                 edge-transition-toggled(v) => { root.edge-transition-toggled(v); }
+                minimize-on-close-toggled(v) => { root.minimize-on-close-toggled(v); }
+                show-floating-hud-toggled(v) => { root.show-floating-hud-toggled(v); }
+                lock-cursor-toggled(v) => { root.lock-cursor-toggled(v); }
+                triple-esc-toggled(v) => { root.triple-esc-toggled(v); }
+                shortcut-mapping-toggled(v) => { root.shortcut-mapping-toggled(v); }
+                lan-server-toggled(v) => { root.lan-server-toggled(v); }
+                auto-check-updates-toggled(v) => { root.auto-check-updates-toggled(v); }
                 launch-at-login-toggled(v) => { root.launch-at-login-toggled(v); }
+                input-switch-shortcut-changed(i) => { root.input-switch-shortcut-changed(i); }
+                update-channel-changed(c) => { root.update-channel-changed(c); }
+                check-updates-clicked => { root.check-updates-clicked(); }
+                switch-to-pre-and-check-clicked => { root.switch-to-pre-and-check-clicked(); }
+                download-update-clicked => { root.download-update-clicked(); }
+                open-release-page-clicked => { root.open-release-page-clicked(); }
                 run-self-test-clicked => { root.run-self-test-clicked(); }
                 minimize-to-tray-clicked => { root.minimize-to-tray-clicked(); }
                 copy-logs-clicked => { root.copy-logs-clicked(); }
