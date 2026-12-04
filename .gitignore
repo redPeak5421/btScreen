@@ -46,6 +46,9 @@ dist/
 *.cer
 *.mobileprovision
 
+# Git Worktrees (Isolated Feature Branches)
+worktree/
+
 # Windows Rust Agent
 windows/target/
 *.exe

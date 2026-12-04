@@ -50,7 +50,7 @@ public struct CaptureHUDCapsuleView: View {
                 HStack(spacing: 5) {
                     HotkeyKeycapsView(combo: switchCombo, style: .darkHUD, compact: true)
                         .fixedSize(horizontal: true, vertical: false)
-                    Text("切换手机")
+                    Text("切换设备")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.90))
                         .lineLimit(1)

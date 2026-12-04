@@ -155,6 +155,11 @@ public struct SettingsView: View {
                     tint: BTScreenTheme.brandCyan
                 )
             }
+
+            HStack(spacing: 12) {
+                toggleRow("进入设备时显示顶部胶囊提示", isOn: $viewModel.settings.showFloatingHUD)
+                toggleRow("进入设备时隐藏电脑光标", isOn: $viewModel.settings.lockLocalCursorWhileCapturing)
+            }
         }
         .glassCard()
     }
@@ -399,12 +404,12 @@ public struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("控制行为与多台手机")
+                    Text("控制行为与多设备连接")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     hotkeyRecorderRow(
-                        label: "切换手机",
+                        label: "切换设备",
                         combo: viewModel.settings.switchDeviceHotkey,
                         target: .switchDevice,
                         canReset: viewModel.settings.switchDeviceHotkey != .defaultSwitchDevice,
@@ -420,13 +425,44 @@ public struct SettingsView: View {
                         spacing: 7
                     ) {
                         toggleRow("连按三次 Esc 退出控制", isOn: $viewModel.settings.enableTripleEscExit)
-                        toggleRow("显示顶部控制提示条", isOn: $viewModel.settings.showFloatingHUD)
-                        toggleRow("控制手机时隐藏电脑光标", isOn: $viewModel.settings.lockLocalCursorWhileCapturing)
-                        toggleRow("⌘+Tab 显示独立手机图标", isOn: $viewModel.settings.enableCmdTabDeviceApps)
+                        toggleRow("⌘+Tab 显示独立设备图标", isOn: $viewModel.settings.enableCmdTabDeviceApps)
                         toggleRow("电脑常用快捷键自动转换", isOn: $viewModel.settings.enableMacShortcutMapping)
-                        toggleRow("打开软件时自动准备连接", isOn: $viewModel.settings.autoAdvertiseOnLaunch)
+                        toggleRow("打开软件时自动准备蓝牙连接", isOn: $viewModel.settings.autoAdvertiseOnLaunch)
                         toggleRow("连接后允许第 2 台手机接入", isOn: $viewModel.settings.keepAdvertisingWhenConnected)
+                        toggleRow("开启 Windows 局域网助手服务", isOn: $viewModel.settings.enableWindowsLANServer)
                         toggleRow("启动时自动检查新版本", isOn: $viewModel.settings.autoCheckUpdatesOnLaunch)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Windows 输入法切换键")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 6)
+                        HStack(spacing: 4) {
+                            ForEach(WindowsInputSwitchShortcut.allCases) { option in
+                                let isSelected = viewModel.settings.windowsInputSwitchShortcut == option
+                                Button {
+                                    viewModel.settings.windowsInputSwitchShortcut = option
+                                } label: {
+                                    Text(option.displayName)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? .white : .secondary)
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 24)
+                                        .background {
+                                            Capsule(style: .continuous)
+                                                .fill(isSelected ? BTScreenTheme.brandSapphire : Color.primary.opacity(0.05))
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background {
+                        RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                            .fill(Color.primary.opacity(0.035))
                     }
                 }
 
