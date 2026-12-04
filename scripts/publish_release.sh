@@ -64,8 +64,8 @@ else
         "$SUMS_FILE" \
         --repo "$REPO" \
         --title "$TITLE" \
-        "${PRE_ARGS[@]}" \
-        "${GH_NOTES_ARGS[@]}"
+        ${PRE_ARGS[@]+"${PRE_ARGS[@]}"} \
+        ${GH_NOTES_ARGS[@]+"${GH_NOTES_ARGS[@]}"}
 fi
 
 echo "==> Published GitHub Release: https://github.com/${REPO}/releases/tag/${TAG}"
