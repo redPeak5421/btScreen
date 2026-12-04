@@ -221,6 +221,7 @@ public struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             if viewModel.hasAvailableUpdateBadge,
                let candidate = viewModel.updateStatus.availableCandidate {
+                let accentColor = candidate.isPrerelease ? BTScreenTheme.warningAmber : BTScreenTheme.captureEmerald
                 Button {
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     openWindow(id: "dashboard")
@@ -229,20 +230,22 @@ public struct MenuBarPopoverView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(BTScreenTheme.captureEmerald)
-                        Text("发现新版本 v\(candidate.version.description)")
+                            .foregroundStyle(accentColor)
+                        Text(candidate.isPrerelease
+                             ? "发现预览版 v\(candidate.version.description)"
+                             : "发现新版本 v\(candidate.version.description)")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.primary)
                         Spacer(minLength: 4)
                         Text("升级")
                             .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(BTScreenTheme.captureEmerald)
+                            .foregroundStyle(accentColor)
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(BTScreenTheme.captureEmerald.opacity(0.11))
+                            .fill(accentColor.opacity(0.11))
                     )
                 }
                 .buttonStyle(.plain)

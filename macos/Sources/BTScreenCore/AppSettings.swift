@@ -167,6 +167,48 @@ public enum WindowsInputSwitchShortcut: String, CaseIterable, Codable, Identifia
     }
 }
 
+/// Release track used when checking GitHub Releases for application updates.
+public enum UpdateChannel: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// Stable GitHub Releases only (`prerelease == false`).
+    case release = "release"
+    /// Preview track: includes GitHub Pre-releases (and any newer stable Releases).
+    case prerelease = "prerelease"
+
+    public var id: String { rawValue }
+
+    public var shortTitle: String {
+        switch self {
+        case .release: return "正式版"
+        case .prerelease: return "预览版"
+        }
+    }
+
+    public var segmentedTitle: String {
+        switch self {
+        case .release: return "正式版 Release"
+        case .prerelease: return "预览版 Pre"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .release: return "正式版 (Release)"
+        case .prerelease: return "预览版 (Pre-release)"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .release: return "仅检查稳定正式版（GitHub Release）"
+        case .prerelease: return "优先检查预览版（GitHub Pre-release），同时兼容更新的正式版"
+        }
+    }
+
+    public var includesPrereleases: Bool {
+        self == .prerelease
+    }
+}
+
 /// User-customizable application preferences (stored locally in UserDefaults, never uploaded).
 public struct BTScreenSettings: Equatable, Codable, Sendable {
     public var pointerSensitivity: Double        // 0.3 ... 3.0
@@ -200,6 +242,12 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
     public var enableWindowsLANServer: Bool
     public var windowsLANPort: UInt16
     public var windowsInputSwitchShortcut: WindowsInputSwitchShortcut
+
+    /// Strongly-typed update channel view backed by `includePrereleaseUpdates` for storage compatibility.
+    public var updateChannel: UpdateChannel {
+        get { includePrereleaseUpdates ? .prerelease : .release }
+        set { includePrereleaseUpdates = newValue.includesPrereleases }
+    }
 
     public static func generateRandomPairKey() -> String {
         let alphabet = Array("abcdefghijkmnpqrstuvwxyz23456789")

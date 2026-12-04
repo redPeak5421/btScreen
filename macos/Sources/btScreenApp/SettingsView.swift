@@ -166,60 +166,133 @@ public struct SettingsView: View {
 
     // MARK: - 3. Clean Software Update Card (No Nested ScrollView)
 
+    private var updateHighlightAccentColor: Color {
+        if viewModel.updateStatus.availableCandidate?.isPrerelease == true {
+            return BTScreenTheme.warningAmber
+        }
+        return BTScreenTheme.captureEmerald
+    }
+
     private var softwareUpdateCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 10) {
-                SectionHeaderView(
-                    title: "软件更新",
-                    subtitle: "当前版本 \(viewModel.currentAppVersionDisplay)",
-                    icon: "arrow.down.circle"
-                )
+            SectionHeaderView(
+                title: "软件更新",
+                subtitle: "当前版本 \(viewModel.currentAppVersionDisplay)",
+                icon: "arrow.down.circle"
+            ) {
+                HStack(spacing: 8) {
+                    updateChannelPicker
 
-                Spacer(minLength: 8)
-
-                if case .upToDate(let current, _, _) = viewModel.updateStatus {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(BTScreenTheme.captureEmerald)
-                        Text("v\(current) 已是最新")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Button {
-                    viewModel.checkForUpdates(userInitiated: true)
-                } label: {
-                    HStack(spacing: 5) {
-                        if case .checking = viewModel.updateStatus {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.72)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
+                    Button {
+                        viewModel.checkForUpdates(userInitiated: true)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if case .checking = viewModel.updateStatus {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.72)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text("检查更新")
                         }
-                        Text("检查更新")
                     }
+                    .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
+                    .disabled(viewModel.updateStatus.isBusy)
                 }
-                .buttonStyle(TactilePillButtonStyle(variant: .primary, compact: true))
-                .disabled(viewModel.updateStatus.isBusy)
             }
 
             updateStateBody
         }
         .glassCard(
             highlighted: viewModel.hasAvailableUpdateBadge,
-            accentColor: BTScreenTheme.captureEmerald
+            accentColor: updateHighlightAccentColor
         )
+    }
+
+    private var updateChannelPicker: some View {
+        HStack(spacing: 2) {
+            ForEach(UpdateChannel.allCases) { channel in
+                let isSelected = viewModel.settings.updateChannel == channel
+                let activeColor = channel == .prerelease ? BTScreenTheme.warningAmber : BTScreenTheme.brandSapphire
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        viewModel.settings.updateChannel = channel
+                    }
+                } label: {
+                    Text(channel.segmentedTitle)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .white : .secondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(activeColor)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .help(channel.detail)
+            }
+        }
+        .padding(2)
+        .background {
+            Capsule(style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        }
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
+        .disabled(viewModel.updateStatus.isBusy)
+        .opacity(viewModel.updateStatus.isBusy ? 0.5 : 1.0)
+    }
+
+    private func upToDateSummary(currentVersion: String, note: String?) -> String {
+        let channelLabel = viewModel.settings.updateChannel.shortTitle
+        if let note, !note.isEmpty {
+            return "v\(currentVersion) 已是\(channelLabel)最新 · \(note)"
+        }
+        return "当前 v\(currentVersion) 已是\(channelLabel)最新版本"
     }
 
     @ViewBuilder
     private var updateStateBody: some View {
         switch viewModel.updateStatus {
-        case .idle, .checking, .upToDate:
+        case .idle, .checking:
             EmptyView()
+
+        case .upToDate(let current, _, let note):
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(BTScreenTheme.captureEmerald)
+
+                Text(upToDateSummary(currentVersion: current, note: note))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if viewModel.settings.updateChannel == .release {
+                    Button("切到 Pre 检查") {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            viewModel.settings.updateChannel = .prerelease
+                        }
+                        viewModel.checkForUpdates(userInitiated: true)
+                    }
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background {
+                RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+            }
 
         case .updateAvailable(let candidate):
             updateCandidateBox(candidate: candidate, mode: .available)
@@ -269,10 +342,20 @@ public struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 StatusBadgePill(
-                    text: "发现新版本 v\(candidate.version.description)",
-                    color: BTScreenTheme.captureEmerald,
+                    text: candidate.isPrerelease
+                        ? "发现预览版 v\(candidate.version.description)"
+                        : "发现新版本 v\(candidate.version.description)",
+                    color: candidate.isPrerelease ? BTScreenTheme.warningAmber : BTScreenTheme.captureEmerald,
                     isPulsing: true
                 )
+
+                if candidate.isPrerelease {
+                    StatusBadgePill(
+                        text: "Pre-release",
+                        color: BTScreenTheme.warningAmber,
+                        icon: "flask"
+                    )
+                }
 
                 if let sizeText = candidate.formattedAssetSize {
                     Text(sizeText)
