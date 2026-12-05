@@ -1,7 +1,151 @@
 import Foundation
 import CoreBluetooth
+import IOBluetooth
 import os
 import BTScreenCore
+
+// MARK: - Deterministic BLE Peer OS & Identity Classifier
+
+/// Pure, unit-testable heuristic classifier that determines whether a connected BLE HID central
+/// is an Apple iOS/iPadOS device or a Windows/PC host from reverse-GATT metadata, Bluetooth bonding
+/// records, and early HID output report behavior.
+public enum BLEPeerClassifier {
+    public static let ancsServiceUUID = "7905F431-B5CE-4E99-A40F-4B1E122D00D0"
+    public static let amsServiceUUID  = "89D3502B-0F36-433A-8EF4-C502AD55F8DC"
+
+    public struct Classification: Equatable, Sendable {
+        public let targetOS: TargetOperatingSystem
+        public let formFactor: DeviceFormFactorPreset?
+        public let cleanDisplayName: String?
+        public let isConfident: Bool
+
+        public init(
+            targetOS: TargetOperatingSystem,
+            formFactor: DeviceFormFactorPreset?,
+            cleanDisplayName: String?,
+            isConfident: Bool
+        ) {
+            self.targetOS = targetOS
+            self.formFactor = formFactor
+            self.cleanDisplayName = cleanDisplayName
+            self.isConfident = isConfident
+        }
+    }
+
+    public static func classify(
+        peripheralName: String? = nil,
+        manufacturer: String? = nil,
+        modelNumber: String? = nil,
+        gapAppearance: UInt16? = nil,
+        serviceUUIDs: Set<String> = [],
+        didCompleteServiceDiscovery: Bool = false,
+        receivedEarlyKeyboardLEDWrite: Bool = false,
+        bondedComputerNames: Set<String> = [],
+        bondedPhoneNames: Set<String> = []
+    ) -> Classification {
+        let trimmedRawName = normalizeRawName(peripheralName)
+        let cleanName = sanitizeDisplayName(trimmedRawName)
+        let lowerName = trimmedRawName?.lowercased() ?? ""
+        let lowerManufacturer = normalizeRawName(manufacturer)?.lowercased() ?? ""
+        let lowerModel = normalizeRawName(modelNumber)?.lowercased() ?? ""
+        let normalizedServices = Set(
+            serviceUUIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        )
+        let normalizedComputerNames = Set(
+            bondedComputerNames.compactMap { normalizeRawName($0)?.lowercased() }
+        )
+        let normalizedPhoneNames = Set(
+            bondedPhoneNames.compactMap { normalizeRawName($0)?.lowercased() }
+        )
+
+        // 1. Apple iOS / iPadOS positive signals (highest priority)
+        let hasAppleService = normalizedServices.contains(ancsServiceUUID)
+            || normalizedServices.contains(amsServiceUUID)
+        let hasAppleModel = lowerModel.hasPrefix("iphone") || lowerModel.hasPrefix("ipad")
+        let hasAppleDIS = hasAppleModel && (lowerManufacturer.contains("apple") || lowerManufacturer.isEmpty)
+        let hasIOSName = lowerName.contains("iphone")
+            || lowerName.contains("ipad")
+            || (!lowerName.isEmpty && normalizedPhoneNames.contains(lowerName))
+
+        if hasAppleService || hasAppleDIS || hasIOSName {
+            let isIPad = lowerModel.contains("ipad") || lowerName.contains("ipad")
+            return Classification(
+                targetOS: .ios,
+                formFactor: isIPad ? .ipad : .iphone,
+                cleanDisplayName: cleanName,
+                isConfident: true
+            )
+        }
+
+        // 2. Windows / PC positive signals
+        let hasComputerAppearance: Bool = {
+            guard let appearance = gapAppearance else { return false }
+            return (appearance >> 6) == 0x0002
+        }()
+        let matchesBondedComputer = !lowerName.isEmpty && normalizedComputerNames.contains(lowerName)
+        let matchesPCNamePattern = !lowerName.isEmpty && (
+            lowerName.contains("desktop-")
+                || lowerName.contains("laptop-")
+                || lowerName.contains("win-")
+                || lowerName.contains("surface")
+                || lowerName.contains("-pc")
+                || lowerName.contains("workstation")
+        )
+        let completedDiscoveryWithoutAppleServices = didCompleteServiceDiscovery && !hasAppleService
+
+        if hasComputerAppearance
+            || matchesBondedComputer
+            || matchesPCNamePattern
+            || completedDiscoveryWithoutAppleServices
+            || receivedEarlyKeyboardLEDWrite {
+            return Classification(
+                targetOS: .windows,
+                formFactor: .windowsLaptop16,
+                cleanDisplayName: cleanName,
+                isConfident: true
+            )
+        }
+
+        // 3. Ambiguous / insufficient evidence yet
+        return Classification(
+            targetOS: .ios,
+            formFactor: nil,
+            cleanDisplayName: cleanName,
+            isConfident: false
+        )
+    }
+
+    private static func normalizeRawName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let stripped = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    private static func sanitizeDisplayName(_ normalized: String?) -> String? {
+        guard let normalized, !normalized.isEmpty else { return nil }
+        let lower = normalized.lowercased()
+        let genericPlaceholders: Set<String> = [
+            "iphone", "ipad", "windows", "设备",
+            "unknown", "null", "(null)", "ble device", "bluetooth device"
+        ]
+        if genericPlaceholders.contains(lower) {
+            return nil
+        }
+        // Reject raw MAC addresses or bare UUID strings as user-facing display names.
+        if normalized.range(
+            of: "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+            options: .regularExpression
+        ) != nil {
+            return nil
+        }
+        if UUID(uuidString: normalized) != nil {
+            return nil
+        }
+        return normalized
+    }
+}
 
 /// Bluetooth Low Energy HID-over-GATT (HOGP) peripheral transport.
 ///
@@ -49,6 +193,38 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         static let manufacturerName = sig("2A29")
         static let modelNumber = sig("2A24")
         static let pnpID = sig("2A50")
+
+        // Reverse-GATT inspection UUIDs (Central/Peripheral client side uses 16-bit SIG & 128-bit Apple UUIDs).
+        static let ancsService = CBUUID(string: BLEPeerClassifier.ancsServiceUUID)
+        static let amsService = CBUUID(string: BLEPeerClassifier.amsServiceUUID)
+        static let inspectGenericAccessService = CBUUID(string: "1800")
+        static let inspectGenericAccessServiceFull = sig("1800")
+        static let inspectDeviceInfoService = CBUUID(string: "180A")
+        static let inspectGapDeviceName = CBUUID(string: "2A00")
+        static let inspectGapDeviceNameFull = sig("2A00")
+        static let inspectGapAppearance = CBUUID(string: "2A01")
+        static let inspectGapAppearanceFull = sig("2A01")
+        static let inspectManufacturerName = CBUUID(string: "2A29")
+        static let inspectModelNumber = CBUUID(string: "2A24")
+    }
+
+    private struct CachedPeerIdentity: Codable, Equatable {
+        var targetOS: TargetOperatingSystem
+        var formFactor: DeviceFormFactorPreset?
+        var displayName: String?
+        var updatedAt: Date
+    }
+
+    private struct PeerInspectionEvidence {
+        var peripheralName: String?
+        var manufacturer: String?
+        var modelNumber: String?
+        var gapAppearance: UInt16?
+        var serviceUUIDs: Set<String> = []
+        var didCompleteServiceDiscovery: Bool = false
+        var receivedEarlyKeyboardLEDWrite: Bool = false
+        var bondedComputerNames: Set<String> = []
+        var bondedPhoneNames: Set<String> = []
     }
 
     private struct ReportKey: Hashable {
@@ -126,6 +302,8 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     // MARK: - Private State
 
     private static let descriptorSchemaDefaultsKey = "com.btscreen.hidDescriptor.v5.centrals"
+    private static let peerIdentityDefaultsKey = "com.btscreen.blePeerIdentity.v1"
+    private static let earlyKeyboardLEDWindowSeconds: TimeInterval = 3.0
     private static let maxConcurrentCentrals = 4
     private let queue = DispatchQueue(label: "com.btscreen.ble.hid", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -140,6 +318,12 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var _isDescriptorFresh = false
 
     private var manager: CBPeripheralManager?
+    private var centralInspector: CBCentralManager?
+    private var inspectedPeripherals: [UUID: CBPeripheral] = [:]
+    private var pendingInspectionUUIDs: Set<UUID> = []
+    private var inspectionEvidence: [UUID: PeerInspectionEvidence] = [:]
+    private var resolvedPeerIdentities: [UUID: BLEPeerClassifier.Classification] = [:]
+    private var cachedPeerIdentities: [String: CachedPeerIdentity]?
     private var wantsAdvertising = false
     private var keepAdvertisingWhenConnected = true
     private var multiCentralAdvRestartArmed = false
@@ -247,7 +431,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
                     self.setBLEAdvertisingFlag(false)
                 }
                 self.startAdvertisingIfReady()
-                self.emitLog("已开启多设备广播：可在第二台 iPhone/iPad「设置 → 蓝牙」中同时连接本机。")
+                self.emitLog("已开启多设备广播：可在另一台设备（iPhone / iPad / Windows）的蓝牙设置中连接本机。")
             } else {
                 self.prepareAndAdvertise()
             }
@@ -328,17 +512,17 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             _connectedPeers.map { peer in
                 BluetoothDeviceInfo(
                     id: peer.id,
-                    name: "iPhone (\(peer.shortCode))",
+                    name: Self.resolvedDeviceDisplayName(for: peer),
                     address: peer.id,
                     isConnected: true,
-                    isLikelyIOS: true
+                    isLikelyIOS: peer.targetOS == .ios
                 )
             }
         }
     }
 
     public func connect(to address: String) throws {
-        emitLog("BLE HID 模式下由 iPhone 主动连接：请在 iPhone「设置 → 蓝牙」中点击本机电脑名。")
+        emitLog("BLE HID 模式下由远端设备主动连接：请在 iPhone/iPad 或 Windows 蓝牙设置中点击本机电脑名。")
         try startAdvertising()
     }
 
@@ -357,9 +541,17 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             self.reportMapReadCentralsThisSession.removeAll()
             self.pendingNotifications.removeAll()
             self.serviceChangedArmed = false
+            self.pendingInspectionUUIDs.removeAll()
+            self.inspectionEvidence.removeAll()
+            self.resolvedPeerIdentities.removeAll()
+            for (_, inspected) in self.inspectedPeripherals {
+                inspected.delegate = nil
+                self.centralInspector?.cancelPeripheralConnection(inspected)
+            }
+            self.inspectedPeripherals.removeAll()
             self.updateSubscribedChannels()
             self.transition(self.wantsAdvertising ? .advertising : .idle)
-            self.emitLog("已停止向已连接设备发送 HID 报文（如需彻底断开，请在对应 iPhone 蓝牙中断开）。")
+            self.emitLog("已停止向已连接设备发送 HID 报文（如需彻底断开，请在对应设备的蓝牙设置中断开）。")
         }
     }
 
@@ -695,13 +887,20 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         let activeUUIDs = activePeerUUIDs()
         let peers: [ConnectedHIDPeer] = activeUUIDs.map { uuid in
             let reports = reportSubscribers[uuid] ?? []
+            let identity = resolvedPeerIdentities[uuid]
             return ConnectedHIDPeer(
                 id: uuid.uuidString,
                 mouseSubscribed: reports.contains(HIDReportID.pointer.rawValue) || bootMouseSubscribers.contains(uuid),
                 keyboardSubscribed: reports.contains(HIDReportID.keyboard.rawValue) || bootKeyboardSubscribers.contains(uuid),
                 consumerSubscribed: reports.contains(HIDReportID.consumer.rawValue),
                 isDescriptorFresh: hasCentralReadCurrentDescriptor(uuid),
-                connectedAt: connectedAtByCentral[uuid] ?? Date()
+                connectedAt: connectedAtByCentral[uuid] ?? Date(),
+                transportKind: .ble,
+                targetOS: identity?.targetOS ?? .ios,
+                remoteDisplays: [],
+                displayName: identity?.cleanDisplayName,
+                hasResolvedOS: identity?.isConfident ?? false,
+                detectedFormFactor: identity?.formFactor
             )
         }
 
@@ -742,10 +941,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         if let primaryPeer {
             let info = BluetoothDeviceInfo(
                 id: primaryPeer.id,
-                name: "iPhone (\(primaryPeer.shortCode))",
+                name: Self.resolvedDeviceDisplayName(for: primaryPeer),
                 address: primaryPeer.id,
                 isConnected: true,
-                isLikelyIOS: true
+                isLikelyIOS: primaryPeer.targetOS == .ios
             )
             transition(.connected(device: info))
         }
@@ -821,6 +1020,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     private func prepareAndAdvertise() {
         guard let manager, manager.state == .poweredOn else { return }
+        _ = ensureCentralInspector()
         if servicesInstalled {
             startAdvertisingIfReady()
         } else if !installingServices {
@@ -1032,6 +1232,237 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         }
     }
 
+    // MARK: - Reverse GATT Inspection & Identity Cache (Runs on self.queue)
+
+    private func ensureCentralInspector() -> CBCentralManager {
+        if let existing = centralInspector {
+            return existing
+        }
+        let inspector = CBCentralManager(
+            delegate: self,
+            queue: self.queue,
+            options: [CBCentralManagerOptionShowPowerAlertKey: false]
+        )
+        self.centralInspector = inspector
+        return inspector
+    }
+
+    private func loadCachedPeerIdentitiesIfNeeded() -> [String: CachedPeerIdentity] {
+        if let cachedPeerIdentities {
+            return cachedPeerIdentities
+        }
+        guard let data = UserDefaults.standard.data(forKey: Self.peerIdentityDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: CachedPeerIdentity].self, from: data)
+        else {
+            cachedPeerIdentities = [:]
+            return [:]
+        }
+        cachedPeerIdentities = decoded
+        return decoded
+    }
+
+    private func restoreCachedPeerIdentityIfNeeded(for uuid: UUID) {
+        guard resolvedPeerIdentities[uuid]?.isConfident != true else { return }
+        let cache = loadCachedPeerIdentitiesIfNeeded()
+        guard let cached = cache[uuid.uuidString] else { return }
+        resolvedPeerIdentities[uuid] = BLEPeerClassifier.Classification(
+            targetOS: cached.targetOS,
+            formFactor: cached.formFactor,
+            cleanDisplayName: cached.displayName,
+            isConfident: true
+        )
+    }
+
+    private func saveCachedPeerIdentity(_ classification: BLEPeerClassifier.Classification, for uuid: UUID) {
+        guard classification.isConfident else { return }
+        var cache = loadCachedPeerIdentitiesIfNeeded()
+        let entry = CachedPeerIdentity(
+            targetOS: classification.targetOS,
+            formFactor: classification.formFactor,
+            displayName: classification.cleanDisplayName,
+            updatedAt: Date()
+        )
+        let key = uuid.uuidString
+        if let existing = cache[key],
+           existing.targetOS == entry.targetOS,
+           existing.formFactor == entry.formFactor,
+           existing.displayName == entry.displayName {
+            return
+        }
+        cache[key] = entry
+        cachedPeerIdentities = cache
+        if let encoded = try? JSONEncoder().encode(cache) {
+            UserDefaults.standard.set(encoded, forKey: Self.peerIdentityDefaultsKey)
+        }
+    }
+
+    private static func fetchBondedBluetoothNames() -> (computers: Set<String>, phones: Set<String>) {
+        guard let rawDevices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else {
+            return ([], [])
+        }
+        var computers = Set<String>()
+        var phones = Set<String>()
+        for device in rawDevices {
+            guard let name = device.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { continue }
+            let major = device.deviceClassMajor
+            if major == BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorComputer) {
+                computers.insert(name)
+            } else if major == BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorPhone) {
+                phones.insert(name)
+            }
+        }
+        return (computers, phones)
+    }
+
+    private func startReverseGATTInspectionIfNeeded(for centralID: UUID) {
+        // 1. Instant 0ms restore from UserDefaults cache if previously identified.
+        restoreCachedPeerIdentityIfNeeded(for: centralID)
+
+        // 2. Refresh bonded IOBluetoothDevice major-class hints once per connection session.
+        if inspectionEvidence[centralID] == nil {
+            let bonded = Self.fetchBondedBluetoothNames()
+            var evidence = PeerInspectionEvidence()
+            evidence.bondedComputerNames = bonded.computers
+            evidence.bondedPhoneNames = bonded.phones
+            inspectionEvidence[centralID] = evidence
+        } else if inspectionEvidence[centralID]?.bondedComputerNames.isEmpty == true
+                    && inspectionEvidence[centralID]?.bondedPhoneNames.isEmpty == true {
+            let bonded = Self.fetchBondedBluetoothNames()
+            inspectionEvidence[centralID]?.bondedComputerNames = bonded.computers
+            inspectionEvidence[centralID]?.bondedPhoneNames = bonded.phones
+        }
+
+        guard inspectedPeripherals[centralID] == nil else { return }
+
+        let inspector = ensureCentralInspector()
+        if inspector.state == .poweredOn {
+            beginPeripheralInspection(for: centralID, using: inspector, notifyUpdates: false)
+        } else {
+            pendingInspectionUUIDs.insert(centralID)
+        }
+    }
+
+    private func beginPeripheralInspection(
+        for centralID: UUID,
+        using inspector: CBCentralManager,
+        notifyUpdates: Bool
+    ) {
+        guard inspectedPeripherals[centralID] == nil else { return }
+        let peripherals = inspector.retrievePeripherals(withIdentifiers: [centralID])
+        guard let peripheral = peripherals.first else { return }
+
+        if let name = peripheral.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            inspectionEvidence[centralID, default: PeerInspectionEvidence()].peripheralName = name
+            reclassifyPeer(centralID, notifyUpdates: notifyUpdates)
+        }
+
+        peripheral.delegate = self
+        inspectedPeripherals[centralID] = peripheral
+        inspector.connect(peripheral, options: nil)
+    }
+
+    private func recordPossibleEarlyKeyboardLEDWrite(for centralID: UUID) {
+        let now = Date()
+        if let connectedAt = connectedAtByCentral[centralID],
+           now.timeIntervalSince(connectedAt) > Self.earlyKeyboardLEDWindowSeconds {
+            return
+        }
+        var evidence = inspectionEvidence[centralID] ?? PeerInspectionEvidence()
+        guard !evidence.receivedEarlyKeyboardLEDWrite else { return }
+        evidence.receivedEarlyKeyboardLEDWrite = true
+        inspectionEvidence[centralID] = evidence
+        reclassifyPeer(centralID, notifyUpdates: true)
+    }
+
+    private func reclassifyPeer(_ uuid: UUID, notifyUpdates: Bool) {
+        let evidence = inspectionEvidence[uuid] ?? PeerInspectionEvidence()
+        let fresh = BLEPeerClassifier.classify(
+            peripheralName: evidence.peripheralName,
+            manufacturer: evidence.manufacturer,
+            modelNumber: evidence.modelNumber,
+            gapAppearance: evidence.gapAppearance,
+            serviceUUIDs: evidence.serviceUUIDs,
+            didCompleteServiceDiscovery: evidence.didCompleteServiceDiscovery,
+            receivedEarlyKeyboardLEDWrite: evidence.receivedEarlyKeyboardLEDWrite,
+            bondedComputerNames: evidence.bondedComputerNames,
+            bondedPhoneNames: evidence.bondedPhoneNames
+        )
+
+        let existing = resolvedPeerIdentities[uuid]
+        let merged: BLEPeerClassifier.Classification
+        if fresh.isConfident {
+            let resolvedName: String? = {
+                if let name = fresh.cleanDisplayName { return name }
+                if let existing, existing.targetOS == fresh.targetOS { return existing.cleanDisplayName }
+                return nil
+            }()
+            let resolvedFormFactor: DeviceFormFactorPreset? = {
+                if let formFactor = fresh.formFactor { return formFactor }
+                if let existing, existing.targetOS == fresh.targetOS { return existing.formFactor }
+                return nil
+            }()
+            merged = BLEPeerClassifier.Classification(
+                targetOS: fresh.targetOS,
+                formFactor: resolvedFormFactor,
+                cleanDisplayName: resolvedName,
+                isConfident: true
+            )
+        } else if let existing, existing.isConfident {
+            merged = BLEPeerClassifier.Classification(
+                targetOS: existing.targetOS,
+                formFactor: existing.formFactor,
+                cleanDisplayName: fresh.cleanDisplayName ?? existing.cleanDisplayName,
+                isConfident: true
+            )
+        } else {
+            merged = fresh
+        }
+
+        guard merged != existing else { return }
+        resolvedPeerIdentities[uuid] = merged
+
+        if merged.isConfident {
+            saveCachedPeerIdentity(merged, for: uuid)
+            if existing?.isConfident != true
+                || existing?.targetOS != merged.targetOS
+                || existing?.cleanDisplayName != merged.cleanDisplayName {
+                let shortID = String(uuid.uuidString.replacingOccurrences(of: "-", with: "").suffix(4)).uppercased()
+                let label = merged.cleanDisplayName ?? "\(merged.targetOS.displayName) (\(shortID))"
+                emitLog("已识别 BLE 设备：\(label)（\(merged.targetOS.displayName)）")
+            }
+        }
+
+        if notifyUpdates {
+            updateSubscribedChannels()
+        }
+    }
+
+    private static func decodeUTF8Characteristic(_ data: Data) -> String? {
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func resolvedDeviceDisplayName(for peer: ConnectedHIDPeer) -> String {
+        if let name = peer.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if peer.hasResolvedOS {
+            if peer.targetOS == .windows {
+                return "Windows (\(peer.shortCode))"
+            }
+            return peer.detectedFormFactor == .ipad
+                ? "iPad (\(peer.shortCode))"
+                : "iPhone (\(peer.shortCode))"
+        }
+        return peer.targetOS == .windows
+            ? "Windows (\(peer.shortCode))"
+            : "设备 (\(peer.shortCode))"
+    }
+
     // MARK: - Helpers
 
     private func transition(_ newState: TransportConnectionState) {
@@ -1055,12 +1486,30 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     }
 
     private func connectedDeviceInfo(for central: CBCentral) -> BluetoothDeviceInfo {
-        BluetoothDeviceInfo(
-            id: central.identifier.uuidString,
-            name: "iPhone（BLE 键鼠）",
-            address: central.identifier.uuidString,
+        let id = central.identifier.uuidString
+        let shortCode = String(id.replacingOccurrences(of: "-", with: "").suffix(4)).uppercased()
+        let identity = resolvedPeerIdentities[central.identifier]
+        let targetOS = identity?.targetOS ?? .ios
+        let name: String = {
+            if let displayName = identity?.cleanDisplayName, !displayName.isEmpty {
+                return displayName
+            }
+            if identity?.isConfident == true {
+                if targetOS == .windows {
+                    return "Windows (\(shortCode))"
+                }
+                return identity?.formFactor == .ipad
+                    ? "iPad (\(shortCode))"
+                    : "iPhone (\(shortCode))"
+            }
+            return targetOS == .windows ? "Windows (\(shortCode))" : "设备 (\(shortCode))"
+        }()
+        return BluetoothDeviceInfo(
+            id: id,
+            name: name,
+            address: id,
             isConnected: true,
-            isLikelyIOS: true
+            isLikelyIOS: targetOS == .ios
         )
     }
 }
@@ -1131,7 +1580,7 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         setBLEAdvertisingFlag(true)
         if !isAnyHostConnected {
             transition(.advertising)
-            emitLog("正在广播 BLE 虚拟鼠标与键盘，请在 iPhone「设置 → 蓝牙」中点击本机电脑名完成配对。")
+            emitLog("正在广播 BLE 虚拟鼠标与键盘，请在 iPhone/iPad 或 Windows 蓝牙设置中点击本机电脑名完成配对。")
         }
     }
 
@@ -1181,6 +1630,7 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
             return
         }
 
+        startReverseGATTInspectionIfNeeded(for: central.identifier)
         updateSubscribedChannels()
         if isNewCentral {
             let count = activePeerUUIDs().count
@@ -1222,6 +1672,13 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
             protocolModeByCentral.removeValue(forKey: central.identifier)
             reportMapReadCentralsThisSession.remove(central.identifier)
             pendingNotifications.removeAll { $0.targetCentral.identifier == central.identifier }
+            pendingInspectionUUIDs.remove(central.identifier)
+            inspectionEvidence.removeValue(forKey: central.identifier)
+            resolvedPeerIdentities.removeValue(forKey: central.identifier)
+            if let inspected = inspectedPeripherals.removeValue(forKey: central.identifier) {
+                inspected.delegate = nil
+                centralInspector?.cancelPeripheralConnection(inspected)
+            }
         }
 
         if subscriptions[central.identifier]?.isEmpty == true {
@@ -1303,9 +1760,13 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
                 break
             case UUIDs.bootKeyboardOutputReport:
                 ledState = value[value.startIndex]
+                recordPossibleEarlyKeyboardLEDWrite(for: request.central.identifier)
             case UUIDs.report:
                 if let key = reportKey(for: request.characteristic), key.type == 2 {
                     ledState = value[value.startIndex] // CapsLock LED etc. (not logged as content)
+                    if key.id == HIDReportID.keyboard.rawValue {
+                        recordPossibleEarlyKeyboardLEDWrite(for: request.central.identifier)
+                    }
                 }
             default:
                 break
@@ -1314,5 +1775,155 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         if let first = requests.first {
             peripheral.respond(to: first, withResult: .success)
         }
+    }
+}
+
+// MARK: - CBCentralManagerDelegate & CBPeripheralDelegate (Reverse GATT Inspection)
+
+extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
+
+    public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central.state == .poweredOn, !pendingInspectionUUIDs.isEmpty else { return }
+        let queued = pendingInspectionUUIDs
+        pendingInspectionUUIDs.removeAll()
+        let activeSet = Set(activePeerUUIDs())
+        for uuid in queued where activeSet.contains(uuid) {
+            beginPeripheralInspection(for: uuid, using: central, notifyUpdates: true)
+        }
+    }
+
+    public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        let uuid = peripheral.identifier
+        guard inspectedPeripherals[uuid] === peripheral else { return }
+
+        if let name = peripheral.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = name
+            reclassifyPeer(uuid, notifyUpdates: true)
+        }
+
+        peripheral.discoverServices([
+            UUIDs.ancsService,
+            UUIDs.amsService,
+            UUIDs.inspectDeviceInfoService,
+            UUIDs.inspectGenericAccessService
+        ])
+    }
+
+    public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        // Keep peripheral record until HID unsubscribes or drop cleanly without tearing down active ACL.
+        if !activePeerUUIDs().contains(peripheral.identifier) {
+            inspectedPeripherals.removeValue(forKey: peripheral.identifier)
+        }
+    }
+
+    public func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        if !activePeerUUIDs().contains(peripheral.identifier) {
+            inspectedPeripherals.removeValue(forKey: peripheral.identifier)
+        }
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let uuid = peripheral.identifier
+        guard inspectedPeripherals[uuid] === peripheral else { return }
+        guard error == nil else { return }
+
+        let services = peripheral.services ?? []
+        var evidence = inspectionEvidence[uuid] ?? PeerInspectionEvidence()
+        for service in services {
+            evidence.serviceUUIDs.insert(service.uuid.uuidString.uppercased())
+        }
+        evidence.didCompleteServiceDiscovery = true
+        inspectionEvidence[uuid] = evidence
+        reclassifyPeer(uuid, notifyUpdates: true)
+
+        for service in services {
+            if service.uuid == UUIDs.inspectDeviceInfoService || service.uuid == UUIDs.deviceInfoService {
+                peripheral.discoverCharacteristics(
+                    [UUIDs.inspectManufacturerName, UUIDs.inspectModelNumber],
+                    for: service
+                )
+            } else if service.uuid == UUIDs.inspectGenericAccessService
+                        || service.uuid == UUIDs.inspectGenericAccessServiceFull {
+                peripheral.discoverCharacteristics(
+                    [UUIDs.inspectGapDeviceName, UUIDs.inspectGapAppearance],
+                    for: service
+                )
+            }
+        }
+    }
+
+    public func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
+        let uuid = peripheral.identifier
+        guard error == nil, inspectedPeripherals[uuid] === peripheral else { return }
+        for char in service.characteristics ?? [] {
+            let charUUID = char.uuid
+            if charUUID == UUIDs.inspectManufacturerName
+                || charUUID == UUIDs.manufacturerName
+                || charUUID == UUIDs.inspectModelNumber
+                || charUUID == UUIDs.modelNumber
+                || charUUID == UUIDs.inspectGapDeviceName
+                || charUUID == UUIDs.inspectGapDeviceNameFull
+                || charUUID == UUIDs.inspectGapAppearance
+                || charUUID == UUIDs.inspectGapAppearanceFull {
+                peripheral.readValue(for: char)
+            }
+        }
+    }
+
+    public func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        let uuid = peripheral.identifier
+        guard error == nil,
+              inspectedPeripherals[uuid] === peripheral,
+              let data = characteristic.value,
+              !data.isEmpty
+        else { return }
+
+        let charUUID = characteristic.uuid
+        if charUUID == UUIDs.inspectManufacturerName || charUUID == UUIDs.manufacturerName {
+            if let value = Self.decodeUTF8Characteristic(data) {
+                inspectionEvidence[uuid, default: PeerInspectionEvidence()].manufacturer = value
+                reclassifyPeer(uuid, notifyUpdates: true)
+            }
+        } else if charUUID == UUIDs.inspectModelNumber || charUUID == UUIDs.modelNumber {
+            if let value = Self.decodeUTF8Characteristic(data) {
+                inspectionEvidence[uuid, default: PeerInspectionEvidence()].modelNumber = value
+                reclassifyPeer(uuid, notifyUpdates: true)
+            }
+        } else if charUUID == UUIDs.inspectGapDeviceName || charUUID == UUIDs.inspectGapDeviceNameFull {
+            if let value = Self.decodeUTF8Characteristic(data) {
+                inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = value
+                reclassifyPeer(uuid, notifyUpdates: true)
+            }
+        } else if charUUID == UUIDs.inspectGapAppearance || charUUID == UUIDs.inspectGapAppearanceFull {
+            if data.count >= 2 {
+                let lo = UInt16(data[data.startIndex])
+                let hi = UInt16(data[data.startIndex + 1])
+                let appearance = lo | (hi << 8)
+                inspectionEvidence[uuid, default: PeerInspectionEvidence()].gapAppearance = appearance
+                reclassifyPeer(uuid, notifyUpdates: true)
+            }
+        }
+    }
+
+    public func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
+        let uuid = peripheral.identifier
+        guard inspectedPeripherals[uuid] === peripheral,
+              let name = peripheral.name,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = name
+        reclassifyPeer(uuid, notifyUpdates: true)
     }
 }
