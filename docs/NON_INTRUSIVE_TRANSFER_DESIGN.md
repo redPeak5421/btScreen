@@ -1,6 +1,6 @@
 # btScreen 非侵入式免同 Wi-Fi 文件与剪贴板互传架构设计
 
-> **文档状态**：架构设计评审稿（面向 Wire Protocol v1.1 与 `BTScreenTransfer` / `BTScreenBluetooth` / `BTScreenLAN` / `btScreen-WinAgent` 演进）  
+> **文档状态**：macOS 端已全量实现并验收通过（Wire Protocol v1.1 + BLE Bulk 2M PHY + Tier 2 OOB ICE + iOS P2P/1.5s AirDrop Watchdog + 单射频零断网守卫）  
 > **覆盖范围**：`Mac ⇄ Windows 10/11`、`Mac ⇄ iPhone / iPad`（严格维持 iOS 端零第三方 App 约束）  
 > **核心目标**：在**绝不断网**、**绝不抢占/劣化现有 Wi-Fi 信道**、**不要求双端处于同一 Wi-Fi** 的前提下，实现低延迟剪贴板（文本 / 截图）与全尺寸文件（含文件夹归档）的无感可靠互传。
 
