@@ -789,16 +789,36 @@ public final class AppViewModel: ObservableObject {
     @Published public private(set) var isMonitoringInput: Bool = false
     @Published public var isRecordingHotkey: Bool = false
     @Published public private(set) var transferStatus: TransferStatus = .idle
+    @Published public private(set) var activeTransferBearer: TransferBearerKind? = nil
+    @Published public private(set) var preferAirDropDirect: Bool = false
     @Published public private(set) var activeNormalizedShadowCursor: CGPoint? = nil
     @Published public private(set) var liveMacNormalizedCursor: CGPoint? = nil
     @Published public private(set) var updateStatus: SoftwareUpdateStatus = .idle
     @Published public var requestedSidebarSection: SidebarSection? = nil
     @Published public private(set) var windowsPairingCode: String = ""
 
+    /// Injectable AirDrop launcher (defaults to `ShortcutProvisioner.shareViaAirDrop(fileURLs:)`).
+    public var airDropLauncher: ([URL]) -> Bool {
+        get { transferCoordinator.airDropLauncher }
+        set { transferCoordinator.airDropLauncher = newValue }
+    }
+
+    /// Configurable iOS HTTP pull watchdog duration before auto-falling back to AirDrop / BLE HID (default `1.5s`).
+    public var iosPullWatchdogDuration: Duration {
+        get { transferCoordinator.iosPullWatchdogDuration }
+        set { transferCoordinator.iosPullWatchdogDuration = newValue }
+    }
+
+    /// Rolling timestamps of recent iOS HTTP pull timeouts within the 10-minute direct-AirDrop memory window.
+    public var iosHTTPPullTimeoutTimestamps: [Date] {
+        transferCoordinator.iosHTTPPullTimeoutTimestamps
+    }
+
     // Core subsystems
     private let classicTransport: ClassicBluetoothHIDTransport
     private let bleTransport: BLEHIDPeripheralTransport
     private let lanTransport: LANWindowsTransport
+    private let transferCoordinator: MultiPathTransferCoordinator
     private let simulatedTransport: SimulatedHIDTransport
     private var activeTransport: HIDTransport
     private let pipeline: HIDPipelineWorker
@@ -817,6 +837,8 @@ public final class AppViewModel: ObservableObject {
 
     private var blePeers: [ConnectedHIDPeer] = []
     private var lanPeers: [ConnectedHIDPeer] = []
+    private var attachedBLEBulkPeerIDs: Set<String> = []
+    private var coordinatorCancellables: Set<AnyCancellable> = []
     private var bleConnectionState: TransportConnectionState = .idle
     private var lanConnectionState: TransportConnectionState = .idle
     private var currentEdgeDragHit: EdgeDragHoverHit? = nil
@@ -857,6 +879,7 @@ public final class AppViewModel: ObservableObject {
         self.classicTransport = classic
         self.bleTransport = ble
         self.lanTransport = lan
+        self.transferCoordinator = MultiPathTransferCoordinator()
         self.simulatedTransport = simulated
         self.activeTransport = ble
         self.windowsPairingCode = lan.currentPairingCode
@@ -1039,10 +1062,55 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    /// Updates the live BLE peer snapshot and reconciles saved devices, OS detection, and aliases.
+    /// Updates the live BLE peer snapshot and reconciles saved devices, OS detection, aliases, and BLE Bulk sessions.
     public func syncBLEPeers(_ peers: [ConnectedHIDPeer]) {
         blePeers = peers
+        reconcileBLEBulkAttachments(onlineBLEPeers: peers)
         handleUnifiedPeersChanged()
+    }
+
+    private func reconcileBLEBulkAttachments(onlineBLEPeers: [ConnectedHIDPeer]) {
+        let onlineIDsUpper = Set(onlineBLEPeers.map { $0.id.uppercased() })
+        for staleID in attachedBLEBulkPeerIDs.subtracting(onlineIDsUpper) {
+            lanTransport.detachBLEBulkPeer(peerID: staleID)
+            attachedBLEBulkPeerIDs.remove(staleID)
+        }
+
+        for peer in onlineBLEPeers {
+            let effectiveOS = targetOS(for: peer.id)
+            guard effectiveOS == .windows || peer.targetOS == .windows else { continue }
+            if bleTransport.isBulkReady(for: peer.id) {
+                ensureBLEBulkAttached(for: peer.id, displayName: peer.displayName)
+            }
+        }
+    }
+
+    private func ensureBLEBulkAttached(for peerID: String, displayName: String? = nil) {
+        let normalized = peerID.uppercased()
+        guard !lanTransport.hasBLEBulkPeer(peerID) else {
+            attachedBLEBulkPeerIDs.insert(normalized)
+            return
+        }
+        let ltk = lanTransport.knownLTK(for: peerID)
+            ?? LANWindowsTransport.deriveOOBBootstrapPairSecret(
+                token: Data("\(bleTransport.hostDeviceID.uuidString):\(normalized)".utf8)
+            )
+        let ble = self.bleTransport
+        let isL2CAP = ble.publishedBulkL2CAPPSM != 0
+        do {
+            try lanTransport.attachBLEBulkPeer(
+                peerID: peerID,
+                ltk: ltk,
+                role: .server,
+                deviceName: displayName,
+                isL2CAP: isL2CAP
+            ) { sealedRecord, channelID in
+                ble.sendBulkRecord(sealedRecord, channelID: channelID, to: peerID)
+            }
+            attachedBLEBulkPeerIDs.insert(normalized)
+        } catch {
+            appendLog(.bluetooth, "挂载 BLE Bulk 离线通道失败：\(error.localizedDescription)")
+        }
     }
 
     public var activePrimaryAlias: String {
@@ -1211,6 +1279,8 @@ public final class AppViewModel: ObservableObject {
         updateTask = nil
         permissionPollTask?.cancel()
         permissionPollTask = nil
+        transferCoordinator.cancelAllWatchdogs()
+        coordinatorCancellables.removeAll()
         edgeDropOverlay.hide()
         deviceStubManager.shutdownAll()
         transferServer.stop()
@@ -2096,12 +2166,33 @@ public final class AppViewModel: ObservableObject {
             statusDetail: detail,
             isBusy: busy,
             isCompleted: completed,
-            fileEndpointURL: transferServer.endpointURLString(for: .fileDrop, useIPAddress: true),
-            clipEndpointURL: transferServer.endpointURLString(for: .clipboardPaste, useIPAddress: true),
-            setupPageURL: transferServer.setupPageURLString(useIPAddress: true),
+            fileEndpointURL: transferServer.preferredShortcutEndpointURLString(for: .fileDrop),
+            clipEndpointURL: transferServer.preferredShortcutEndpointURLString(for: .clipboardPaste),
+            setupPageURL: transferServer.preferredSetupPageURLString(),
             targetDeviceName: activePrimaryAlias,
-            isConnected: connectionState.isConnected
+            isConnected: connectionState.isConnected,
+            activeChannelLabel: resolvedActiveChannelLabel
         )
+    }
+
+    public var resolvedActiveChannelLabel: String? {
+        if let activeTransferBearer {
+            return activeTransferBearer.localizedDisplayLabel
+        }
+        guard connectionState.isConnected else { return nil }
+        if activePrimaryTransportKind == .lan {
+            let bearer = lanTransport.activeBearer(for: resolvedPrimaryDeviceID) ?? .lanDirectUnicast
+            return bearer.localizedDisplayLabel
+        }
+        if activePrimaryTargetOS == .windows {
+            if let primaryID = resolvedPrimaryDeviceID,
+               (bleTransport.isBulkReady(for: primaryID) || lanTransport.hasBLEBulkPeer(primaryID)) {
+                return TransferBearerKind.bleBulkGATT.localizedDisplayLabel
+            }
+            return nil
+        }
+        return (preferAirDropDirect ? TransferBearerKind.iosAirDropFallback : TransferBearerKind.iosLocalHTTP)
+            .localizedDisplayLabel
     }
 
     public func updateDevicePlacement(_ deviceID: String, placement: DeviceScreenPlacement) {
@@ -2137,36 +2228,91 @@ public final class AppViewModel: ObservableObject {
         let targetKind = effectiveTargetID.map { transportKind(for: $0) } ?? activePrimaryTransportKind
         let targetOS = effectiveTargetID.map { self.targetOS(for: $0) } ?? activePrimaryTargetOS
 
-        // 1. Windows LAN peer: send files directly over the encrypted LAN channel (no iOS Button 4 pulse!).
-        if targetKind == .lan, let deviceID = effectiveTargetID {
-            for url in fileURLs {
-                lanTransport.sendFile(at: url, to: deviceID)
+        // 1. Mac ⇄ Windows (BOTH .lan AND .ble with active BLE Bulk): route through MultiPathTransferCoordinator!
+        if targetOS == .windows, let deviceID = effectiveTargetID {
+            if bleTransport.isBulkReady(for: deviceID) && !lanTransport.hasBLEBulkPeer(deviceID) {
+                let name = deviceListEntries.first(where: { $0.id == deviceID })?.alias
+                ensureBLEBulkAttached(for: deviceID, displayName: name)
             }
-            let summary = fileURLs.count == 1
-                ? fileURLs[0].lastPathComponent
-                : "\(fileURLs[0].lastPathComponent) 等 \(fileURLs.count) 个文件"
-            transferStatus = .completed(title: summary)
-            lastStatusMessage = "已通过局域网直传至 Windows：\(summary)"
-            appendLog(.lan, "局域网直传文件至 Windows（\(fileURLs.count) 项）：\(summary)")
+            let hasLAN = (targetKind == .lan) || lanTransport.hasTCPPeer(deviceID)
+            let hasBLEBulk = bleTransport.isBulkReady(for: deviceID) || lanTransport.hasBLEBulkPeer(deviceID)
+
+            if hasLAN || hasBLEBulk {
+                let summary = fileURLs.count == 1
+                    ? fileURLs[0].lastPathComponent
+                    : "\(fileURLs[0].lastPathComponent) 等 \(fileURLs.count) 个文件"
+                let coordinator = self.transferCoordinator
+                let lan = self.lanTransport
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let outcome = await coordinator.sendFilesToWindows(
+                        fileURLs,
+                        peerID: deviceID,
+                        lanTransport: lan,
+                        hasBLEBulk: hasBLEBulk
+                    )
+                    if outcome.dispatched, let bearer = outcome.bearerUsed {
+                        self.transferStatus = .completed(title: summary)
+                        if let hint = outcome.fallbackHint {
+                            self.lastStatusMessage = "\(hint)（\(summary)）"
+                        } else {
+                            self.lastStatusMessage = "已通过\(bearer.localizedDisplayLabel)发送至 Windows：\(summary)"
+                        }
+                        self.appendLog(.lan, "已通过\(bearer.localizedDisplayLabel)直传文件至 Windows（\(fileURLs.count) 项）：\(summary)")
+                    } else {
+                        let msg = outcome.fallbackHint ?? "无法直传文件至 Windows，请检查网络连接或开启蓝牙离线通道"
+                        self.transferStatus = .failed(message: msg)
+                        self.lastStatusMessage = msg
+                        self.appendLog(.lan, "Windows 文件直传未完成：\(msg)")
+                    }
+                }
+                return
+            }
+
+            // Windows BLE without WinAgent Bulk service yet: fall back to HTTP staging (NEVER pulse iOS Button 4!).
+            do {
+                let staged = try transferServer.stageFiles(fileURLs)
+                let mb = Double(staged.totalBytes) / (1024.0 * 1024.0)
+                let sizeLabel = mb >= 1.0 ? String(format: "%.1f MB", mb) : String(format: "%.0f KB", max(1, Double(staged.totalBytes) / 1024.0))
+                lastStatusMessage = "文件已就绪（\(sizeLabel)）：请在 Windows 浏览器打开互传页下载，或运行 WinAgent 启用跨网/蓝牙直传"
+                appendLog(.system, "已装载 Windows 网页互传文件（\(fileURLs.count) 项，共 \(sizeLabel)）")
+            } catch {
+                let msg = error.localizedDescription
+                transferStatus = .failed(message: msg)
+                lastStatusMessage = msg
+                appendLog(.system, "装载文件失败：\(msg)")
+            }
             return
         }
 
-        // 2. BLE / HTTP staging path (iOS pulses Button 4; Windows BLE NEVER pulses Button 4!).
-        do {
-            let staged = try transferServer.stageFiles(fileURLs)
-            let mb = Double(staged.totalBytes) / (1024.0 * 1024.0)
-            let sizeLabel = mb >= 1.0 ? String(format: "%.1f MB", mb) : String(format: "%.0f KB", max(1, Double(staged.totalBytes) / 1024.0))
+        // 2. Mac ⇄ iOS: .local P2P/USB HTTP staging + Button 4 pulse + 1.5s Pull Watchdog -> native AirDrop!
+        let outcome = transferCoordinator.dispatchIOSFileDrop(
+            fileURLs: fileURLs,
+            transferServer: transferServer,
+            isPeerConnected: canStartCapture,
+            pulseButton4: { [weak self] in
+                self?.pipeline.sendPointerButtonPulse(.button4, durationMs: 75)
+            }
+        )
+
+        switch outcome {
+        case .immediateAirDrop(let launched):
+            let summary = fileURLs.count == 1
+                ? fileURLs[0].lastPathComponent
+                : "\(fileURLs[0].lastPathComponent) 等 \(fileURLs.count) 个文件"
+            transferStatus = launched ? .completed(title: summary) : .failed(message: "隔空投送当前不可用")
+
+        case .stagedHTTPWaitingPull(let title, let totalBytes):
+            let mb = Double(totalBytes) / (1024.0 * 1024.0)
+            let sizeLabel = mb >= 1.0 ? String(format: "%.1f MB", mb) : String(format: "%.0f KB", max(1, Double(totalBytes) / 1024.0))
             appendLog(.system, "已装载待投送文件（\(fileURLs.count) 项，共 \(sizeLabel)）")
-            if targetOS == .windows {
-                lastStatusMessage = "文件已就绪（\(sizeLabel)）：请在 Windows 浏览器打开互传页下载，或运行 WinAgent 局域网助手直传"
-            } else if canStartCapture {
-                pipeline.sendPointerButtonPulse(.button4, durationMs: 75)
-                lastStatusMessage = "已触发无感投送：\(staged.title)（\(sizeLabel)）"
+            if canStartCapture {
+                lastStatusMessage = "已触发无感投送：\(title)（\(sizeLabel)，1.5 秒无直连拉取将自动切换隔空投送）"
             } else {
                 lastStatusMessage = "文件已就绪：请连接手机或访问安装页拉取"
             }
-        } catch {
-            let msg = error.localizedDescription
+
+        case .failed(let msg):
             transferStatus = .failed(message: msg)
             lastStatusMessage = msg
             appendLog(.system, "装载文件失败：\(msg)")
@@ -2189,66 +2335,147 @@ public final class AppViewModel: ObservableObject {
         let targetKind = activePrimaryTransportKind
         let targetOS = activePrimaryTargetOS
 
-        // 1. Windows LAN peer: push Mac clipboard directly over LAN and send Ctrl+V!
-        if targetKind == .lan, let deviceID = targetID {
-            let pb = NSPasteboard.general
-            var pushed = false
-            if let text = pb.string(forType: .string), !text.isEmpty {
-                lanTransport.sendClipboardText(text, to: deviceID)
-                pushed = true
-                appendLog(.lan, "已同步 Mac 文本剪贴板至 Windows（\(text.count) 字符）")
-            } else if let pngData = Self.readPasteboardPNGData(from: pb), !pngData.isEmpty {
-                lanTransport.sendClipboardPNG(pngData, to: deviceID)
-                pushed = true
-                let kb = max(1, pngData.count / 1024)
-                appendLog(.lan, "已同步 Mac 图片剪贴板至 Windows（\(kb) KB）")
+        // 1. Mac ⇄ Windows (BOTH .lan AND .ble with active BLE Bulk): encrypted clipboard push + Ctrl+V!
+        if targetOS == .windows, let deviceID = targetID {
+            if bleTransport.isBulkReady(for: deviceID) && !lanTransport.hasBLEBulkPeer(deviceID) {
+                let name = deviceListEntries.first(where: { $0.id == deviceID })?.alias
+                ensureBLEBulkAttached(for: deviceID, displayName: name)
             }
+            let hasLAN = (targetKind == .lan) || lanTransport.hasTCPPeer(deviceID)
+            let hasBLEBulk = bleTransport.isBulkReady(for: deviceID) || lanTransport.hasBLEBulkPeer(deviceID)
 
-            guard pushed else {
-                lastStatusMessage = "当前 Mac 剪贴板为空或不包含可同步的文本/图片"
+            if hasLAN || hasBLEBulk {
+                let pb = NSPasteboard.general
+                let clipboardText = pb.string(forType: .string).flatMap { $0.isEmpty ? nil : $0 }
+                let clipboardPNG = clipboardText == nil ? Self.readPasteboardPNGData(from: pb) : nil
+
+                guard clipboardText != nil || (clipboardPNG?.isEmpty == false) else {
+                    lastStatusMessage = "当前 Mac 剪贴板为空或不包含可同步的文本/图片"
+                    return
+                }
+
+                let coordinator = self.transferCoordinator
+                let lan = self.lanTransport
+                let alias = self.activePrimaryAlias
+                lastStatusMessage = "正在推送剪贴板并粘贴至 \(alias)..."
+
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let outcome: WindowsTransferExecutionResult
+                    let isImage: Bool
+                    if let text = clipboardText {
+                        isImage = false
+                        outcome = await coordinator.sendClipboardTextToWindows(
+                            text,
+                            peerID: deviceID,
+                            lanTransport: lan,
+                            hasBLEBulk: hasBLEBulk
+                        )
+                        if outcome.dispatched {
+                            let label = outcome.bearerUsed?.localizedDisplayLabel ?? "跨网直连"
+                            self.appendLog(.lan, "已通过\(label)同步 Mac 文本剪贴板至 Windows（\(text.count) 字符）")
+                        }
+                    } else if let pngData = clipboardPNG, !pngData.isEmpty {
+                        isImage = true
+                        outcome = await coordinator.sendClipboardPNGToWindows(
+                            pngData,
+                            peerID: deviceID,
+                            lanTransport: lan,
+                            hasBLEBulk: hasBLEBulk
+                        )
+                        if outcome.dispatched {
+                            let kb = max(1, pngData.count / 1024)
+                            let label = outcome.bearerUsed?.localizedDisplayLabel ?? "跨网直连"
+                            self.appendLog(.lan, "已通过\(label)同步 Mac 图片剪贴板至 Windows（\(kb) KB）")
+                        }
+                    } else {
+                        return
+                    }
+
+                    guard outcome.dispatched else {
+                        self.lastStatusMessage = outcome.fallbackHint ?? "剪贴板同步至 Windows 失败"
+                        return
+                    }
+
+                    let usedBLE = outcome.bearerUsed == .bleBulkGATT || outcome.bearerUsed == .bleL2CAP
+                    let pasteDelayMs = usedBLE ? (isImage ? 260 : 120) : 45
+                    try? await Task.sleep(for: .milliseconds(pasteDelayMs))
+                    guard self.canStartCapture else { return }
+                    self.pipeline.sendKeyboardPulse(
+                        KeyboardReport(modifiers: .leftControl, keycodes: [0x19]), // Ctrl+V (0x19 = HID 'v')
+                        durationMs: usedBLE ? 40 : 24
+                    )
+                    let label = outcome.bearerUsed?.localizedDisplayLabel ?? "跨网直连"
+                    self.lastStatusMessage = "已通过\(label)粘贴至 \(alias)"
+                }
                 return
             }
 
-            lastStatusMessage = "已推送剪贴板并粘贴至 \(activePrimaryAlias)..."
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(45))
-                guard let self, self.canStartCapture else { return }
-                self.pipeline.sendKeyboardPulse(
-                    KeyboardReport(modifiers: .leftControl, keycodes: [0x19]), // Ctrl+V (0x19 = HID 'v')
-                    durationMs: 24
-                )
+            // Windows BLE without WinAgent Bulk service yet: HTTP fallback (never pulses iOS Button 5).
+            do {
+                let staged = try transferServer.stageCurrentPasteboardDetailed()
+                appendLog(.capture, "已装载 Windows 网页剪贴板同步载荷（\(staged.title)）")
+                lastStatusMessage = "当前为蓝牙直连 Windows，已准备好网页互传剪贴板；运行 WinAgent 可支持跨网或纯蓝牙自动同步粘贴"
+            } catch {
+                let msg = error.localizedDescription
+                transferStatus = .failed(message: msg)
+                lastStatusMessage = msg
+                appendLog(.system, "剪贴板同步提示：\(msg)")
             }
             return
         }
 
-        // 2. BLE path (Windows BLE never pulses iOS Button 5; iOS BLE preserves 100% existing Shortcut flow).
+        // 2. Mac ⇄ iOS: stage detailed pasteboard + pulse Button 5 + 1.5s Pull Watchdog
+        //    (image timeout -> temp PNG 30s shred + AirDrop; ASCII timeout <= 512 chars -> offline BLE HID typing!).
         do {
-            let staged = try transferServer.stageCurrentPasteboard()
+            let staged = try transferServer.stageCurrentPasteboardDetailed()
             appendLog(.capture, "已装载跨机剪贴板同步载荷（\(staged.title)）")
-            if targetOS == .windows {
-                lastStatusMessage = "当前为蓝牙直连 Windows，已准备好网页互传剪贴板；运行 WinAgent 局域网助手可自动同步粘贴"
-                return
-            }
-            guard canStartCapture else {
+            let outcome = transferCoordinator.dispatchIOSClipboardPaste(
+                staged: staged,
+                transferServer: transferServer,
+                isPeerConnected: canStartCapture,
+                pulseButton5: { [weak self] in
+                    self?.pipeline.sendPointerButtonPulse(.button5, durationMs: 70)
+                },
+                typePlainASCIIFallback: { [weak self] ascii in
+                    guard let self else { return }
+                    let strokes = ShortcutProvisioner.hidKeystrokesForASCII(ascii)
+                    self.pipeline.sendASCIIKeystrokes(strokes, launchMode: .directInput, pressReturnAtEnd: false)
+                }
+            )
+            switch outcome {
+            case .stagedHTTPWaitingPull:
+                lastStatusMessage = "正在同步 Mac 剪贴板并粘贴至 \(activePrimaryAlias)（1.5 秒无直连将自动离线兜底）..."
+            case .stagedHTTPNoConnectedPeer:
                 lastStatusMessage = "剪贴板载荷已就绪，连接手机后即可同步粘贴"
-                return
-            }
-            // Pulse HID Mouse Button 5 to invoke iPhone's `btScreen跨机粘贴` Shortcut, then auto-send ⌘+V!
-            pipeline.sendPointerButtonPulse(.button5, durationMs: 70)
-            lastStatusMessage = "正在同步 Mac 剪贴板并粘贴至 \(activePrimaryAlias)..."
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(420))
-                guard let self, self.canStartCapture else { return }
-                self.pipeline.sendKeyboardPulse(
-                    KeyboardReport(modifiers: .leftGUI, keycodes: [0x19]), // 0x19 = HID 'v'
-                    durationMs: 55
-                )
             }
         } catch {
             let msg = error.localizedDescription
             transferStatus = .failed(message: msg)
             lastStatusMessage = msg
             appendLog(.system, "剪贴板同步提示：\(msg)")
+        }
+    }
+
+    /// Exports the signed `btScreen离线剪贴板.shortcut` (`BTS1:<Base64>:<CRC16>` decoder) via AirDrop (§4.2).
+    public func exportOfflineClipboardShortcutViaAirDrop() {
+        lastStatusMessage = "正在准备「\(ShortcutProvisioner.offlineClipboardShortcutDisplayName)」离线剪贴板快捷指令..."
+        let provisioner = self.shortcutProvisioner
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let signedURL = await Task.detached(priority: .userInitiated) {
+                provisioner.provisionOfflineClipboardShortcut()
+            }.value
+            guard let signedURL else {
+                self.lastStatusMessage = "未能签发离线剪贴板快捷指令（请检查本机是否登录 Apple ID 或存在预签名模板）"
+                self.appendLog(.system, "离线剪贴板快捷指令签发不可用")
+                return
+            }
+            let ok = self.airDropLauncher([signedURL])
+            self.lastStatusMessage = ok
+                ? "已通过隔空投送发送「\(ShortcutProvisioner.offlineClipboardShortcutDisplayName)」：在手机点添加即可支持离线短文本粘贴"
+                : "已生成离线剪贴板快捷指令：\(signedURL.lastPathComponent)"
+            self.appendLog(.system, "已导出离线剪贴板快捷指令：\(signedURL.lastPathComponent)")
         }
     }
 
@@ -2268,7 +2495,7 @@ public final class AppViewModel: ObservableObject {
     public func pushShortcutViaAirDrop(isFileDrop: Bool) {
         let kind: ShortcutKind = isFileDrop ? .fileDrop : .clipboardPaste
         _ = try? transferServer.startIfNeeded()
-        let endpointURL = transferServer.endpointURLString(for: kind, useIPAddress: true)
+        let endpointURL = transferServer.preferredShortcutEndpointURLString(for: kind)
         let forceOffline = settings.forceOfflineShortcutTemplate
 
         lastStatusMessage = "正在准备「\(kind.shortcutDisplayName)」快捷指令包..."
@@ -2281,14 +2508,14 @@ public final class AppViewModel: ObservableObject {
             )
             switch result {
             case .dynamicSigned(let fileURL, _):
-                let ok = ShortcutProvisioner.shareViaAirDrop(fileURLs: [fileURL])
+                let ok = self.airDropLauncher([fileURL])
                 self.lastStatusMessage = ok
-                    ? "已动态签名（免填地址）并拉起 AirDrop：在手机点「添加快捷指令」即可"
+                    ? "已动态签名（.local 免换 IP）并拉起 AirDrop：在手机点「添加快捷指令」即可"
                     : "已生成签名快捷指令：\(fileURL.lastPathComponent)"
                 self.appendLog(.system, "已动态签名并下发快捷指令：\(kind.shortcutDisplayName)")
 
             case .bundledSignedTemplate(let fileURL, _, _):
-                let ok = ShortcutProvisioner.shareViaAirDrop(fileURLs: [fileURL])
+                let ok = self.airDropLauncher([fileURL])
                 self.lastStatusMessage = ok
                     ? "已发送无 Apple ID 通用签名模板：手机弹出地址框时点「蓝牙自动敲入地址」"
                     : "已定位通用签名模板：\(fileURL.lastPathComponent)"
@@ -2303,7 +2530,7 @@ public final class AppViewModel: ObservableObject {
 
     public func openTransferSetupOnPhoneViaBLE() {
         _ = try? transferServer.startIfNeeded()
-        let setupURL = transferServer.setupPageURLString(useIPAddress: true)
+        let setupURL = transferServer.preferredSetupPageURLString()
         guard connectionState.isConnected else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(setupURL, forType: .string)
@@ -2319,7 +2546,7 @@ public final class AppViewModel: ObservableObject {
     public func typeTransferEndpointViaBLE(isFileDrop: Bool) {
         let kind: ShortcutKind = isFileDrop ? .fileDrop : .clipboardPaste
         _ = try? transferServer.startIfNeeded()
-        let endpointURL = transferServer.endpointURLString(for: kind, useIPAddress: true)
+        let endpointURL = transferServer.preferredShortcutEndpointURLString(for: kind)
         guard connectionState.isConnected else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(endpointURL, forType: .string)
@@ -2489,6 +2716,87 @@ public final class AppViewModel: ObservableObject {
             }
         }
 
+        // Mirror MultiPathTransferCoordinator published state into AppViewModel for SwiftUI updates.
+        transferCoordinator.$activeBearer
+            .receive(on: RunLoop.main)
+            .sink { [weak self] bearer in
+                self?.activeTransferBearer = bearer
+            }
+            .store(in: &coordinatorCancellables)
+
+        transferCoordinator.$preferAirDropDirect
+            .receive(on: RunLoop.main)
+            .sink { [weak self] direct in
+                self?.preferAirDropDirect = direct
+            }
+            .store(in: &coordinatorCancellables)
+
+        transferCoordinator.onStatusMessage = { [weak self] msg in
+            self?.lastStatusMessage = msg
+        }
+
+        transferCoordinator.onLog = { [weak self] msg in
+            self?.appendLog(.system, msg)
+        }
+
+        // Wire Tier 1 BLE Bulk (`B75C0001` GATT / L2CAP) <-> LANWindowsTransport encrypted record pipeline.
+        let ble = self.bleTransport
+        let lan = self.lanTransport
+        bleTransport.onBulkRecordReceived = { [weak self] centralID, channelID, sealedRecord in
+            if !lan.hasBLEBulkPeer(centralID) {
+                let normalized = centralID.uppercased()
+                let ltk = lan.knownLTK(for: centralID)
+                    ?? LANWindowsTransport.deriveOOBBootstrapPairSecret(
+                        token: Data("\(ble.hostDeviceID.uuidString):\(normalized)".utf8)
+                    )
+                try? lan.attachBLEBulkPeer(
+                    peerID: centralID,
+                    ltk: ltk,
+                    role: .server,
+                    isL2CAP: ble.publishedBulkL2CAPPSM != 0
+                ) { record, ch in
+                    ble.sendBulkRecord(record, channelID: ch, to: centralID)
+                }
+                Task { @MainActor [weak self] in
+                    self?.attachedBLEBulkPeerIDs.insert(normalized)
+                }
+            }
+            lan.ingestBLEBulkRecord(from: centralID, channelID: channelID, sealedRecord: sealedRecord)
+        }
+
+        lanTransport.onPeerBearerChanged = { [weak self] _, bearer in
+            Task { @MainActor [weak self] in
+                self?.transferCoordinator.updateActiveBearer(bearer)
+            }
+        }
+
+        // Wire LocalTransferServer HTTP pull activity -> cancel 1.5s AirDrop watchdog & reset preferAirDropDirect!
+        transferServer.onPullActivity = { [weak self] kind, method in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.transferCoordinator.handleIOSHTTPPullActivity(kind: kind, method: method)
+                if kind == .clipboardPaste && method == "GET" && self.canStartCapture && self.activePrimaryTargetOS == .ios {
+                    try? await Task.sleep(for: .milliseconds(240))
+                    guard self.canStartCapture && self.activePrimaryTargetOS == .ios else { return }
+                    self.pipeline.sendKeyboardPulse(
+                        KeyboardReport(modifiers: .leftGUI, keycodes: [0x19]), // ⌘+V (0x19 = HID 'v')
+                        durationMs: 55
+                    )
+                }
+            }
+        }
+
+        let offlineExportToken = NotificationCenter.default.addObserver(
+            forName: FileTransferView.exportOfflineClipboardShortcutNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.exportOfflineClipboardShortcutViaAirDrop()
+            }
+        }
+        appObservers.append(offlineExportToken)
+
         transferServer.onStatusChanged = { [weak self] newStatus in
             Task { @MainActor [weak self] in
                 self?.transferStatus = newStatus
@@ -2499,7 +2807,7 @@ public final class AppViewModel: ObservableObject {
         let flagBox = self.offlineShortcutFlagBox
         transferServer.setSignedShortcutProvider { kind in
             let forceOffline = flagBox.get()
-            let endpoint = server.endpointURLString(for: kind, useIPAddress: true)
+            let endpoint = server.preferredShortcutEndpointURLString(for: kind)
             return ShortcutProvisioner.signedShortcutData(
                 kind: kind,
                 endpointURL: endpoint,

@@ -16,6 +16,7 @@ public struct TransferPanelState: Equatable, Sendable {
     public var setupPageURL: String
     public var targetDeviceName: String
     public var isConnected: Bool
+    public var activeChannelLabel: String?
 
     public init(
         statusBadgeText: String = "就绪",
@@ -26,7 +27,8 @@ public struct TransferPanelState: Equatable, Sendable {
         clipEndpointURL: String = "",
         setupPageURL: String = "",
         targetDeviceName: String = "未连接设备",
-        isConnected: Bool = false
+        isConnected: Bool = false,
+        activeChannelLabel: String? = nil
     ) {
         self.statusBadgeText = statusBadgeText
         self.statusDetail = statusDetail
@@ -37,12 +39,15 @@ public struct TransferPanelState: Equatable, Sendable {
         self.setupPageURL = setupPageURL
         self.targetDeviceName = targetDeviceName
         self.isConnected = isConnected
+        self.activeChannelLabel = activeChannelLabel
     }
 }
 
 // MARK: - Seamless File Drop & Cross-Device Clipboard View
 
 public struct FileTransferView: View {
+    public static let exportOfflineClipboardShortcutNotification = Notification.Name("com.btscreen.exportOfflineClipboardShortcut")
+
     public var state: TransferPanelState
     @Binding public var enableCrossDevicePaste: Bool
     @Binding public var forceOfflineShortcutTemplate: Bool
@@ -54,6 +59,7 @@ public struct FileTransferView: View {
     public var onTypeEndpointViaBLE: (_ isFileDrop: Bool) -> Void
     public var onPulseMouseSideButton: (_ buttonNumber: Int) -> Void
     public var onRegeneratePairKey: () -> Void
+    public var onExportOfflineClipboardShortcut: (() -> Void)?
 
     @State private var isDropTargeted = false
     @State private var isSetupCardExpanded = true
@@ -77,7 +83,8 @@ public struct FileTransferView: View {
         onOpenSetupOnPhoneViaBLE: @escaping () -> Void,
         onTypeEndpointViaBLE: @escaping (_ isFileDrop: Bool) -> Void,
         onPulseMouseSideButton: @escaping (_ buttonNumber: Int) -> Void,
-        onRegeneratePairKey: @escaping () -> Void
+        onRegeneratePairKey: @escaping () -> Void,
+        onExportOfflineClipboardShortcut: (() -> Void)? = nil
     ) {
         self.state = state
         self._enableCrossDevicePaste = enableCrossDevicePaste
@@ -90,6 +97,7 @@ public struct FileTransferView: View {
         self.onTypeEndpointViaBLE = onTypeEndpointViaBLE
         self.onPulseMouseSideButton = onPulseMouseSideButton
         self.onRegeneratePairKey = onRegeneratePairKey
+        self.onExportOfflineClipboardShortcut = onExportOfflineClipboardShortcut
     }
 
     private var statusAccentColor: Color {
@@ -141,17 +149,46 @@ public struct FileTransferView: View {
     // MARK: - Card 1: Two-Column File Drop & Cross-Device Clipboard
 
     private var transferAndClipboardCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            SectionHeaderView(
-                title: "传文件与剪贴板",
-                subtitle: "确保电脑与手机在同一 Wi‑Fi（或手机个人热点）",
-                icon: "paperplane.fill"
-            ) {
-                StatusBadgePill(
-                    text: state.isConnected ? "手机已连接" : "手机未连接",
-                    color: state.isConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.neutralSlate,
-                    icon: state.isConnected ? "checkmark.circle.fill" : "iphone.slash"
-                )
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(BTScreenTheme.brandSapphire)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(BTScreenTheme.brandSapphire.opacity(0.12))
+                        )
+
+                    Text("传文件与剪贴板")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        if let channelLabel = state.activeChannelLabel, !channelLabel.isEmpty {
+                            StatusBadgePill(
+                                text: channelLabel,
+                                color: Self.channelBadgeColor(for: channelLabel),
+                                icon: Self.channelBadgeIcon(for: channelLabel)
+                            )
+                        }
+
+                        StatusBadgePill(
+                            text: state.isConnected ? "设备已连接" : "设备未连接",
+                            color: state.isConnected ? BTScreenTheme.captureEmerald : BTScreenTheme.neutralSlate,
+                            icon: state.isConnected ? "checkmark.circle.fill" : "iphone.slash"
+                        )
+                    }
+                }
+
+                Text("免同 Wi‑Fi 零断网互传 · 自动优选雷电 / 跨网直连 / 蓝牙离线 / 隔空投送")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             HStack(spacing: 10) {
@@ -165,6 +202,38 @@ public struct FileTransferView: View {
             highlighted: isDropTargeted || state.isBusy,
             accentColor: isDropTargeted ? BTScreenTheme.captureEmerald : BTScreenTheme.brandCyan
         )
+    }
+
+    private static func channelBadgeColor(for label: String) -> Color {
+        if label.contains("雷电") || label.contains("跨网") {
+            return BTScreenTheme.brandSapphire
+        }
+        if label.contains("AirDrop") || label.contains("隔空投送") {
+            return BTScreenTheme.captureEmerald
+        }
+        if label.contains("USB") || label.contains("点对点") {
+            return BTScreenTheme.captureTeal
+        }
+        return BTScreenTheme.brandCyan
+    }
+
+    private static func channelBadgeIcon(for label: String) -> String {
+        if label.contains("雷电") {
+            return "bolt.horizontal.fill"
+        }
+        if label.contains("跨网") {
+            return "network"
+        }
+        if label.contains("AirDrop") || label.contains("隔空投送") {
+            return "airplayaudio"
+        }
+        if label.contains("USB") || label.contains("点对点") {
+            return "cable.connector"
+        }
+        if label.contains("同信道") {
+            return "wifi"
+        }
+        return "dot.radiowaves.left.and.right"
     }
 
     private var fileDropZone: some View {
@@ -523,11 +592,23 @@ public struct FileTransferView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("连接地址与密钥")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
+                        Button("导出离线剪贴板指令") {
+                            if let onExportOfflineClipboardShortcut {
+                                onExportOfflineClipboardShortcut()
+                            } else {
+                                NotificationCenter.default.post(
+                                    name: Self.exportOfflineClipboardShortcutNotification,
+                                    object: nil
+                                )
+                            }
+                        }
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+
                         Button("重置连接密钥") {
                             onRegeneratePairKey()
                         }
@@ -538,7 +619,7 @@ public struct FileTransferView: View {
                     endpointCopyRow(label: "收文件", value: state.fileEndpointURL, tag: "file")
                     endpointCopyRow(label: "跨机粘贴", value: state.clipEndpointURL, tag: "clip")
 
-                    Text("提示：如果公司 Wi‑Fi 禁止设备互访导致网页打不开，开启手机「个人热点」让电脑连接即可正常传输。")
+                    Text("提示：跨网或 iPhone 使用 5G 时无需开启热点，插 USB 线走高速直连，或等待 1.5 秒自动无感回退至原生隔空投送（AirDrop）。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

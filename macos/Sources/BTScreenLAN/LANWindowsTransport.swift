@@ -1,29 +1,67 @@
 import Foundation
+import CoreGraphics
 import CryptoKit
+import Darwin
+import ImageIO
 import Network
+import UniformTypeIdentifiers
 import os
 import BTScreenCore
+import BTScreenTransfer
 
-// MARK: - LAN Windows Transport (Network.framework + CryptoKit)
+// MARK: - Tier 2 Happy Eyeballs Direct Candidate Race Outcome
 
-/// Encrypted, zero-PKI LAN companion transport for Windows `btScreen-WinAgent` peers.
+/// Result of a staggered Tier 2 Happy Eyeballs direct-connect race (`400ms` budget, `50ms` stagger).
+public struct DirectCandidateRaceResult: Equatable, Sendable {
+    public let winnerCandidate: LANDirectCandidate
+    public let peerID: String
+    public let bearerKind: TransferBearerKind
+    public let elapsedMilliseconds: Double
+
+    public init(
+        winnerCandidate: LANDirectCandidate,
+        peerID: String,
+        bearerKind: TransferBearerKind,
+        elapsedMilliseconds: Double
+    ) {
+        self.winnerCandidate = winnerCandidate
+        self.peerID = peerID
+        self.bearerKind = bearerKind
+        self.elapsedMilliseconds = elapsedMilliseconds
+    }
+}
+
+// MARK: - LAN Windows Transport (Network.framework + CryptoKit + Wire v1.1 Multi-Path)
+
+/// Encrypted, zero-PKI multi-path companion transport for Windows `btScreen-WinAgent` peers.
 ///
-/// Implements `protocol/wire_v1.md`:
+/// Implements `protocol/wire_v1.md` (v1.0 & v1.1):
 /// - `NWListener` advertising Bonjour `_btscreen._tcp` on TCP (`TCP_NODELAY = true`, keepalive enabled).
 /// - 3-flight X25519 + HKDF-SHA256 + HMAC-SHA256 handshake with 6-digit pairing code (max 5 failed attempts
-///   before automatic code rotation) and persistent 32-byte LTK storage in `UserDefaults`.
-/// - Full-duplex ChaCha20-Poly1305 encrypted transport for sub-2ms HID input, edge warp sync,
-///   heartbeats, bidirectional clipboard, and SHA-256 verified file transfer.
-/// - Privacy: never logs keystrokes, clipboard text, or image/file contents.
+///   before automatic code rotation), 30s single-use `oob_bootstrap_token`, and persistent 32-byte LTK storage.
+/// - Tier 1 BLE Bulk encrypted channel support (`attachBLEBulkPeer` / `ingestBLEBulkRecord`) with automatic
+///   clipboard image compression for BLE and per-channel ChaCha20-Poly1305 sessions.
+/// - Tier 2 Out-of-Band `0x16 EndpointCandidates` + staggered Happy Eyeballs (`400ms` budget, `50ms` stagger)
+///   with IPv6 Link-Local `fe80::...%<scope>` support.
+/// - Tier 3 `0x17 ChannelUpgrade` strict Single-Radio Zero-Drop Guard (`rejected_single_radio_drop`).
+/// - Wire v1.1 resumable `.btscreen-part-<uuid>` + LZ4/LZFSE chunked file transfer with immediate `.part`
+///   deletion on checksum mismatch or cancel (V-06).
+/// - Privacy: never logs keystrokes, clipboard text, PSKs, LTKs, or image/file contents.
 public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
 
     // MARK: - Internal Peer Session Types
+
+    private enum UnderlyingLink {
+        case tcp(NWConnection)
+        case bleBulk(sendRecord: @Sendable (_ sealedRecord: Data, _ channelID: UInt8) -> Bool, isL2CAP: Bool)
+    }
 
     private enum HandshakePhase {
         case awaitingClientHello
         case awaitingClientAuth(LANServerHandshake)
         case awaitingServerHello(LANClientHandshake, pairSecret: Data, host: String, port: UInt16)
         case established(LANCryptoSession)
+        case bleBulkEstablished
     }
 
     private struct InboundClipboardBuffer {
@@ -34,36 +72,112 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
 
     private struct InboundFileTransfer {
         let offer: LANFileOfferPayload
-        let tempURL: URL
+        let partURL: URL
         let finalFilename: String
         let handle: FileHandle
         var hasher: SHA256
         var receivedBytes: UInt64
     }
 
+    private struct OutboundFileTransfer {
+        let transferID: UUID
+        let fileURL: URL
+        let filename: String
+        let fileSize: UInt64
+        let sha256Hex: String
+        let peerID: String
+        let chunkSize: Int
+        let useLZ4: Bool
+        let maxBytesToSend: UInt64?
+        var hasStartedStreaming: Bool
+        var isFinished: Bool
+        var fallbackTimer: DispatchSourceTimer?
+    }
+
+    private struct OOBBootstrapEntry {
+        let id: UUID
+        let token: Data
+        let pairSecret: Data
+        let peerIDNormalized: String?
+        let expiresAt: Date
+    }
+
     private final class PeerConnection {
-        let connectionID: ObjectIdentifier
-        let connection: NWConnection
+        let linkID = UUID()
+        let link: UnderlyingLink
         var framer = LANRecordFramer()
         var phase: HandshakePhase
         var peerUUID: UUID?
+        var peerIDOverride: String?
         var deviceName: String
         var targetOS: TargetOperatingSystem = .windows
         var remoteDisplays: [RemoteDisplayDescriptor] = []
+        var protocolMinor: UInt8 = 0
+        var capabilities: Set<String> = []
+        var bearerKind: TransferBearerKind
         let connectedAt = Date()
         var lastActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
         var inboundClipboards: [UUID: InboundClipboardBuffer] = [:]
         var inboundFiles: [UUID: InboundFileTransfer] = [:]
+        var remoteCandidatesPayload: LANEndpointCandidatesPayload?
+        var remoteCandidatesExpiresAt: Date?
 
-        init(connection: NWConnection, phase: HandshakePhase, defaultName: String = "Windows PC") {
-            self.connectionID = ObjectIdentifier(connection)
-            self.connection = connection
+        // BLE Bulk per-channel AEAD sessions keyed by §5.3 channelID (`0x00`/`0x01`/`0x02`).
+        var bleBulkLTK: Data?
+        var bleBulkRole: LANCryptoRole?
+        var bleChannelSessions: [UInt8: LANCryptoSession] = [:]
+
+        // Optional hooks used exclusively during Happy Eyeballs direct candidate racing.
+        var onRaceEstablished: ((PeerConnection) -> Void)?
+        var onRaceFailed: ((PeerConnection) -> Void)?
+
+        init(
+            connection: NWConnection,
+            phase: HandshakePhase,
+            defaultName: String = "Windows PC",
+            bearerKind: TransferBearerKind = .lanDirectUnicast
+        ) {
+            self.link = .tcp(connection)
             self.phase = phase
             self.deviceName = defaultName
+            self.bearerKind = bearerKind
+        }
+
+        init(
+            blePeerID: String,
+            ltk: Data,
+            role: LANCryptoRole,
+            sessions: [UInt8: LANCryptoSession],
+            defaultName: String,
+            capabilities: Set<String>,
+            isL2CAP: Bool,
+            sendRecord: @escaping @Sendable (_ sealedRecord: Data, _ channelID: UInt8) -> Bool
+        ) {
+            self.link = .bleBulk(sendRecord: sendRecord, isL2CAP: isL2CAP)
+            self.phase = .bleBulkEstablished
+            self.peerUUID = UUID(uuidString: blePeerID)
+            self.peerIDOverride = blePeerID
+            self.deviceName = defaultName
+            self.protocolMinor = LANWireProtocolConstants.protocolMinorVersion
+            self.capabilities = capabilities
+            self.bearerKind = isL2CAP ? .bleL2CAP : .bleBulkGATT
+            self.bleBulkLTK = ltk
+            self.bleBulkRole = role
+            self.bleChannelSessions = sessions
+        }
+
+        var tcpConnection: NWConnection? {
+            if case .tcp(let conn) = link { return conn }
+            return nil
+        }
+
+        var isBLEBulk: Bool {
+            if case .bleBulk = link { return true }
+            return false
         }
 
         var peerIDString: String? {
-            peerUUID?.uuidString
+            peerIDOverride ?? peerUUID?.uuidString
         }
 
         var session: LANCryptoSession? {
@@ -71,10 +185,21 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             return nil
         }
 
-        func cleanupOpenTransfers() {
+        /// Closes open file handles while keeping `.btscreen-part-<uuid>` files on disk so a reconnect
+        /// can negotiate Wire v1.1 `FileAck(status=0x03)` mid-transfer resume (V-05).
+        func closeOpenFileHandlesPreservingPartFiles() {
             for (_, transfer) in inboundFiles {
                 try? transfer.handle.close()
-                try? FileManager.default.removeItem(at: transfer.tempURL)
+            }
+            inboundFiles.removeAll()
+            inboundClipboards.removeAll()
+        }
+
+        /// Closes open file handles AND deletes `.btscreen-part-<uuid>` files immediately (V-06).
+        func abortAndDeleteOpenTransfers() {
+            for (_, transfer) in inboundFiles {
+                try? transfer.handle.close()
+                try? FileManager.default.removeItem(at: transfer.partURL)
             }
             inboundFiles.removeAll()
             inboundClipboards.removeAll()
@@ -93,12 +218,16 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     private static let localDeviceIDDefaultsKey = "com.btscreen.lan.localDeviceID.v1"
     private static let pairedLTKsDefaultsKey = "com.btscreen.lan.pairedLTKs.v1"
     private static let maxPairingFailuresBeforeRotation = 5
-    private static let inlineUTF8Threshold = 65_536          // 64 KiB
-    private static let streamChunkSize = 64 * 1024           // 64 KiB
+    private static let inlineUTF8Threshold = 65_536                 // 64 KiB
+    private static let tcpStreamChunkSize = 64 * 1024               // 64 KiB
+    private static let bleStreamChunkSize = 16 * 1024               // 16 KiB (keeps BLE HID P0 responsive)
     private static let maxClipboardBytes: UInt64 = 32 * 1024 * 1024 // 32 MiB
     private static let maxFileBytes: UInt64 = 512 * 1024 * 1024     // 512 MiB
     private static let heartbeatIntervalSeconds: TimeInterval = 5.0
     private static let peerIdleTimeoutSeconds: TimeInterval = 25.0
+    private static let oobBootstrapSalt = Data("btScreen-v1.1-oob-salt".utf8)
+    private static let oobBootstrapInfo = Data("btScreen-v1.1-oob-pair-key".utf8)
+    private static let bleBulkSalt = Data("btScreen-v1.1-ble-bulk-salt".utf8)
 
     // MARK: - HIDTransport Properties & Callbacks
 
@@ -118,11 +247,43 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     /// Fires when a Windows LAN peer sends remote HID input or an `EnterEdge` transition toward macOS.
     public var onRemoteInputEvent: ((_ deviceID: String, _ frame: LANWireFrame) -> Void)?
 
-    /// Fires when clipboard text or PNG image data is received from a Windows LAN peer.
+    /// Fires when clipboard text or PNG image data is received from a Windows peer (TCP or BLE Bulk).
     public var onRemoteClipboardReceived: ((_ deviceID: String, _ text: String?, _ pngData: Data?) -> Void)?
 
-    /// Fires when a SHA-256 verified file transfer from a Windows LAN peer completes and is saved to disk.
+    /// Fires when a SHA-256 verified file transfer from a Windows peer completes and is saved to disk.
     public var onRemoteFileReceived: ((_ deviceID: String, _ savedURL: URL) -> Void)?
+
+    /// Fires when an outbound file transfer receives a `0x36 FileAck` (`status=0/1/2/3`).
+    public var onOutboundFileAckReceived: ((_ deviceID: String, _ transferID: UUID, _ status: UInt8, _ confirmedOffset: UInt64?) -> Void)?
+
+    /// Fires when a peer delivers `0x16 EndpointCandidates` over BLE Bulk or TCP.
+    public var onRemoteEndpointCandidatesReceived: ((_ deviceID: String, _ payload: LANEndpointCandidatesPayload) -> Void)?
+
+    /// Fires when a peer delivers `0x17 ChannelUpgrade` (`req`/`ack`/`ready`/`teardown`).
+    public var onChannelUpgradeEvent: ((_ deviceID: String, _ frame: LANChannelUpgradeFrame) -> Void)?
+
+    /// Fires when a peer's `0x10 DeviceInfo` payload is received.
+    public var onPeerDeviceInfoReceived: ((_ deviceID: String, _ info: LANDeviceInfoPayload) -> Void)?
+
+    /// Fires whenever the active transfer bearer for `deviceID` changes (e.g. BLE Bulk -> Thunderbolt/LAN).
+    public var onPeerBearerChanged: ((_ deviceID: String, _ bearer: TransferBearerKind) -> Void)?
+
+    /// Injectable Wi-Fi STA status inspector used by the Tier 3 Single-Radio Zero-Drop Guard (default: live `CoreWLAN`).
+    public var wifiSTAStatusProvider: @Sendable () -> WiFiSTAStatus {
+        get { withLock { _wifiSTAStatusProvider } }
+        set { withLock { _wifiSTAStatusProvider = newValue } }
+    }
+
+    /// Optional download directory override (primarily for isolated integration tests; defaults to `~/Downloads/btScreen`).
+    public var downloadDirectoryOverride: URL? {
+        get { withLock { _downloadDirectoryOverride } }
+        set { withLock { _downloadDirectoryOverride = newValue } }
+    }
+
+    /// Stable local host UUID used in Wire handshakes and `DeviceInfo`.
+    public var localDeviceUUID: UUID {
+        localDeviceID
+    }
 
     /// Currently active 6-digit pairing code displayed in the macOS UI.
     public var currentPairingCode: String {
@@ -134,7 +295,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         withLock { _listeningPort }
     }
 
-    /// Snapshot of currently authenticated LAN peers.
+    /// Snapshot of currently authenticated TCP LAN peers.
     public var connectedPeers: [ConnectedHIDPeer] {
         withLock { _connectedPeers }
     }
@@ -158,25 +319,32 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     private var _isListening: Bool = false
     private var _currentPairingCode: String
     private var _connectedPeers: [ConnectedHIDPeer] = []
+    private var _wifiSTAStatusProvider: @Sendable () -> WiFiSTAStatus = { WiFiChannelInspector.currentSTAStatus() }
+    private var _downloadDirectoryOverride: URL?
 
     // Queue-confined state
     private var listener: NWListener?
     private var heartbeatTimer: DispatchSourceTimer?
-    private var connectionsByObjID: [ObjectIdentifier: PeerConnection] = [:]
-    private var establishedByPeerID: [String: PeerConnection] = [:]
-    private var connectedOrder: [String] = []
+    private var connectionsByLinkID: [UUID: PeerConnection] = [:]
+    private var establishedByPeerID: [String: PeerConnection] = [:]     // TCP LAN peers
+    private var bleBulkPeersByID: [String: PeerConnection] = [:]        // Uppercased peerID -> BLE Bulk peer
+    private var connectedOrder: [String] = []                           // TCP peer order
     private var targetSelection: HIDTargetSelection = .default
     private var failedPairingAttempts: Int = 0
-    private var knownLTKs: [String: Data] = [:] // UUID string (uppercased) -> 32B LTK
+    private var knownLTKs: [String: Data] = [:]                         // UUID string (uppercased) -> 32B LTK
+    private var activeOOBBootstrapTokens: [OOBBootstrapEntry] = []      // 30s single-use OOB bootstrap tokens
     private var localDisplays: [RemoteDisplayDescriptor] = []
     private var outboundClipboards: [UUID: OutboundClipboardEntry] = [:]
+    private var outboundFiles: [UUID: OutboundFileTransfer] = [:]
+    private var endpointCandidatesGeneration: UInt64 = 0
 
     // MARK: - Init
 
     public init(
         deviceName: String = Host.current().localizedName ?? "btScreen",
         port: UInt16 = LANWireProtocolConstants.defaultPort,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        downloadDirectoryOverride: URL? = nil
     ) {
         self.userDefaults = userDefaults
         self._deviceName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -185,6 +353,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         self._configuredPort = port
         self._listeningPort = port
         self._currentPairingCode = LANCryptoPrimitives.generatePairingCode()
+        self._downloadDirectoryOverride = downloadDirectoryOverride
         self.localDeviceID = Self.loadOrCreateLocalDeviceID(in: userDefaults)
         self.knownLTKs = Self.loadStoredLTKs(in: userDefaults)
     }
@@ -192,13 +361,19 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     deinit {
         heartbeatTimer?.cancel()
         listener?.cancel()
-        for peer in connectionsByObjID.values {
-            peer.cleanupOpenTransfers()
-            peer.connection.cancel()
+        for outbound in outboundFiles.values {
+            outbound.fallbackTimer?.cancel()
+        }
+        for peer in connectionsByLinkID.values {
+            peer.closeOpenFileHandlesPreservingPartFiles()
+            peer.tcpConnection?.cancel()
+        }
+        for peer in bleBulkPeersByID.values {
+            peer.closeOpenFileHandlesPreservingPartFiles()
         }
     }
 
-    // MARK: - Pairing & Configuration Controls
+    // MARK: - Pairing, LTK & OOB Bootstrap Token Controls
 
     /// Rotates the 6-digit pairing code and resets the failed-attempt rate-limit counter.
     @discardableResult
@@ -220,6 +395,22 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         }
     }
 
+    /// Returns a stored 32-byte LTK for `deviceID` if present.
+    public func knownLTK(for deviceID: String) -> Data? {
+        queue.sync {
+            knownLTKs[deviceID.uppercased()]
+        }
+    }
+
+    /// Persists a 32-byte LTK for `deviceID` (e.g., when synchronizing BLE-bonded credentials).
+    public func storeLTK(_ ltk: Data, for deviceID: String) {
+        guard ltk.count == 32 else { return }
+        queue.sync {
+            knownLTKs[deviceID.uppercased()] = ltk
+            persistStoredLTKs()
+        }
+    }
+
     /// Removes a stored Long-Term Key for `deviceID` and disconnects that peer if currently connected.
     public func revokePairedDevice(_ deviceID: String) {
         queue.async { [weak self] in
@@ -231,6 +422,551 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 ?? self.establishedByPeerID.values.first(where: { $0.peerIDString?.uppercased() == normalized }) {
                 self.closePeer(peer, reason: "已撤销配对凭据")
             }
+            if let blePeer = self.bleBulkPeersByID.removeValue(forKey: normalized) {
+                blePeer.abortAndDeleteOpenTransfers()
+            }
+        }
+    }
+
+    /// Derives a 32-byte Wire v1.1 `pair_secret` from a 32-byte single-use `oob_bootstrap_token` via HKDF-SHA256 (§3.2).
+    public static func deriveOOBBootstrapPairSecret(token: Data) -> Data {
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: token),
+            salt: oobBootstrapSalt,
+            info: oobBootstrapInfo,
+            outputByteCount: 32
+        )
+        return derived.withUnsafeBytes { Data($0) }
+    }
+
+    /// Computes the 16-char lowercase hex SHA-256 prefix advertised as `ltk_fingerprint_sha256_prefix` (§5.1).
+    public static func ltkFingerprintPrefix(for ltk: Data) -> String {
+        String(LANCryptoPrimitives.sha256Hex(of: ltk).prefix(16))
+    }
+
+    /// Derives a directional ChaCha20-Poly1305 session for a specific §5.3 BLE Bulk logical channel (`0x00`/`0x01`/`0x02`)
+    /// so control frames can preempt bulk file records without AEAD nonce desynchronization.
+    public static func deriveBLEBulkChannelSession(
+        ltk: Data,
+        role: LANCryptoRole,
+        channelID: UInt8
+    ) throws -> LANCryptoSession {
+        guard ltk.count == 32 else {
+            throw LANCryptoError.invalidKeyLength(expected: 32, actual: ltk.count)
+        }
+        let ikm = SymmetricKey(data: ltk)
+        let c2sInfo = Data("btScreen-v1.1-ble-c2s-ch\(channelID)".utf8)
+        let s2cInfo = Data("btScreen-v1.1-ble-s2c-ch\(channelID)".utf8)
+        let c2sKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: bleBulkSalt, info: c2sInfo, outputByteCount: 32)
+            .withUnsafeBytes { Data($0) }
+        let s2cKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: bleBulkSalt, info: s2cInfo, outputByteCount: 32)
+            .withUnsafeBytes { Data($0) }
+        return try LANCryptoSession(role: role, c2sKey: c2sKey, s2cKey: s2cKey, longTermKey: ltk)
+    }
+
+    /// Issues a 30-second single-use `oob_bootstrap_token` (32 CSPRNG bytes) scoped optionally to `peerID` (§3.2).
+    @discardableResult
+    public func issueOOBBootstrapToken(for peerID: String? = nil, ttlSeconds: TimeInterval = 30.0) -> Data {
+        let token = LANCryptoPrimitives.randomBytes(count: 32)
+        let pairSecret = Self.deriveOOBBootstrapPairSecret(token: token)
+        let entry = OOBBootstrapEntry(
+            id: UUID(),
+            token: token,
+            pairSecret: pairSecret,
+            peerIDNormalized: peerID?.uppercased(),
+            expiresAt: Date().addingTimeInterval(max(1.0, ttlSeconds))
+        )
+        queue.sync {
+            pruneExpiredOOBBootstrapTokensLocked(now: Date())
+            activeOOBBootstrapTokens.append(entry)
+        }
+        return token
+    }
+
+    /// Validates and consumes a single-use `oob_bootstrap_token`, returning its HKDF-derived 32-byte `pair_secret`
+    /// once and immediately invalidating the token so it cannot be replayed.
+    public func consumeOOBBootstrapPairSecret(token: Data, now: Date = Date()) -> Data? {
+        queue.sync {
+            pruneExpiredOOBBootstrapTokensLocked(now: now)
+            guard let idx = activeOOBBootstrapTokens.firstIndex(where: {
+                LANCryptoPrimitives.constantTimeEqual($0.token, token)
+            }) else {
+                return nil
+            }
+            let entry = activeOOBBootstrapTokens.remove(at: idx)
+            return entry.pairSecret
+        }
+    }
+
+    // MARK: - Tier 1 BLE Bulk Session Support
+
+    /// Attaches an encrypted Wire v1.1 peer session backed by Tier 1 BLE Bulk (`B75C0001` GATT or L2CAP CoC)
+    /// so `sendClipboardText`, `sendClipboardPNG`, `sendFile`, `0x16 EndpointCandidates`, and `0x17 ChannelUpgrade`
+    /// operate transparently over BLE when no TCP LAN socket is connected.
+    public func attachBLEBulkPeer(
+        peerID: String,
+        ltk: Data,
+        role: LANCryptoRole = .server,
+        deviceName: String? = nil,
+        capabilities: [String] = LANWireProtocolConstants.defaultV11Capabilities,
+        isL2CAP: Bool = false,
+        sendRecord: @escaping @Sendable (_ sealedRecord: Data, _ channelID: UInt8) -> Bool
+    ) throws {
+        guard ltk.count == 32 else {
+            throw LANCryptoError.invalidKeyLength(expected: 32, actual: ltk.count)
+        }
+        var sessions: [UInt8: LANCryptoSession] = [:]
+        for ch in [BLEBulkChannelID.control, BLEBulkChannelID.clipboard, BLEBulkChannelID.file] {
+            sessions[ch] = try Self.deriveBLEBulkChannelSession(ltk: ltk, role: role, channelID: ch)
+        }
+
+        let normalizedKey = peerID.uppercased()
+        let resolvedName = (deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? deviceName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "Windows (\(String(peerID.replacingOccurrences(of: "-", with: "").suffix(4)).uppercased()))"
+        let bearer: TransferBearerKind = isL2CAP ? .bleL2CAP : .bleBulkGATT
+
+        queue.sync {
+            if let old = bleBulkPeersByID.removeValue(forKey: normalizedKey) {
+                old.closeOpenFileHandlesPreservingPartFiles()
+            }
+            let peer = PeerConnection(
+                blePeerID: peerID,
+                ltk: ltk,
+                role: role,
+                sessions: sessions,
+                defaultName: resolvedName,
+                capabilities: Set(capabilities),
+                isL2CAP: isL2CAP,
+                sendRecord: sendRecord
+            )
+            bleBulkPeersByID[normalizedKey] = peer
+            if knownLTKs[normalizedKey] == nil {
+                knownLTKs[normalizedKey] = ltk
+                persistStoredLTKs()
+            }
+        }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.onPeerBearerChanged?(peerID, bearer)
+            self.emitLog("已挂载 Tier 1 蓝牙离线加密通道（\(resolvedName)，\(bearer.localizedDisplayLabel)）")
+        }
+    }
+
+    /// Detaches a Tier 1 BLE Bulk peer session while preserving any partial `.btscreen-part-*` files for resume.
+    public func detachBLEBulkPeer(peerID: String) {
+        let normalized = peerID.uppercased()
+        queue.async { [weak self] in
+            guard let self, let old = self.bleBulkPeersByID.removeValue(forKey: normalized) else { return }
+            old.closeOpenFileHandlesPreservingPartFiles()
+            self.emitLog("已卸载 Tier 1 蓝牙离线通道（\(old.deviceName)）")
+        }
+    }
+
+    /// Ingests one complete reassembled ChaCha20-Poly1305 record arriving from `BLEHIDPeripheralTransport.onBulkRecordReceived`.
+    public func ingestBLEBulkRecord(from peerID: String, channelID: UInt8, sealedRecord: Data) {
+        let normalized = peerID.uppercased()
+        queue.async { [weak self] in
+            guard let self, let peer = self.bleBulkPeersByID[normalized] else { return }
+            peer.lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            do {
+                let session = try self.bleSessionLocked(for: peer, channelID: channelID)
+                let frame = try session.openFrame(sealedRecord)
+                self.handleEncryptedFrame(frame, from: peer)
+            } catch {
+                self.emitLog("BLE Bulk 加密记录校验失败（channel=\(channelID)）：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Returns `true` if `peerID` currently has an authenticated TCP (Tier 2) connection.
+    public func hasTCPPeer(_ peerID: String) -> Bool {
+        let normalized = peerID.uppercased()
+        return queue.sync {
+            establishedByPeerID[peerID] != nil
+                || establishedByPeerID.values.contains { $0.peerIDString?.uppercased() == normalized }
+        }
+    }
+
+    /// Returns `true` if `peerID` currently has an attached Tier 1 BLE Bulk encrypted channel.
+    public func hasBLEBulkPeer(_ peerID: String) -> Bool {
+        let normalized = peerID.uppercased()
+        return queue.sync {
+            bleBulkPeersByID[normalized] != nil
+        }
+    }
+
+    /// Returns the preferred currently active bearer for `deviceID` (Tier 2 TCP/Thunderbolt preferred over Tier 1 BLE Bulk).
+    public func activeBearer(for deviceID: String? = nil) -> TransferBearerKind? {
+        queue.sync {
+            resolveSinglePeerLocked(deviceID: deviceID)?.bearerKind
+        }
+    }
+
+    /// Returns the peer's advertised Wire v1.1 capability set (`["ble_bulk_v1", "lz4", ...]`).
+    public func peerCapabilities(for deviceID: String) -> Set<String> {
+        queue.sync {
+            resolveSinglePeerLocked(deviceID: deviceID)?.capabilities ?? []
+        }
+    }
+
+    /// Returns non-expired remote direct-connect candidates received via `0x16 EndpointCandidates` for `deviceID`.
+    public func remoteCandidates(for deviceID: String) -> [LANDirectCandidate] {
+        let now = Date()
+        return queue.sync {
+            guard let peer = resolveSinglePeerLocked(deviceID: deviceID),
+                  let payload = peer.remoteCandidatesPayload,
+                  let expiresAt = peer.remoteCandidatesExpiresAt,
+                  now < expiresAt else {
+                return []
+            }
+            return payload.sortedCandidates
+        }
+    }
+
+    // MARK: - Tier 2 Out-of-Band `0x16 EndpointCandidates` & Happy Eyeballs Direct Dialer
+
+    /// Builds a `0x16 EndpointCandidates` payload from live `WiFiChannelInspector` + `NetworkCandidateEnumerator`
+    /// results, attaching either `ltk_fingerprint_sha256_prefix` (if already paired) or a 30s single-use
+    /// `oob_bootstrap_token_b64` (if not yet paired).
+    public func buildEndpointCandidatesPayload(
+        for peerID: String? = nil,
+        includeOOBBootstrapTokenIfUnpaired: Bool = true
+    ) -> LANEndpointCandidatesPayload {
+        let sta = wifiSTAStatusProvider()
+        let wifiInfo = LANWiFiSTAInfo(
+            connected: sta.isAssociated,
+            band: sta.band,
+            channel: sta.channelNumber,
+            bandwidthMHz: sta.channelWidthMHz,
+            supportsSCCGO: false
+        )
+        let activePort: UInt16 = {
+            let p = listeningPort
+            return p > 0 ? p : withLock { _configuredPort }
+        }()
+        let rawCandidates = NetworkCandidateEnumerator.enumerateDirectCandidates(
+            tcpPort: activePort,
+            wifiInterfaceName: sta.interfaceName
+        )
+        let wireCandidates = rawCandidates.map { cand in
+            LANDirectCandidate(
+                id: cand.id,
+                kind: cand.kind,
+                ip: cand.ip,
+                port: cand.port,
+                transport: cand.transport,
+                scopeHint: cand.scopeInterface,
+                priority: cand.priority,
+                mtu: cand.mtu
+            )
+        }
+
+        return queue.sync {
+            endpointCandidatesGeneration &+= 1
+            let generation = endpointCandidatesGeneration
+
+            var ltkPrefix: String?
+            var oobTokenB64: String?
+            if let peerID, let ltk = knownLTKs[peerID.uppercased()] {
+                ltkPrefix = Self.ltkFingerprintPrefix(for: ltk)
+            } else if includeOOBBootstrapTokenIfUnpaired {
+                let token = LANCryptoPrimitives.randomBytes(count: 32)
+                let pairSecret = Self.deriveOOBBootstrapPairSecret(token: token)
+                pruneExpiredOOBBootstrapTokensLocked(now: Date())
+                activeOOBBootstrapTokens.append(
+                    OOBBootstrapEntry(
+                        id: UUID(),
+                        token: token,
+                        pairSecret: pairSecret,
+                        peerIDNormalized: peerID?.uppercased(),
+                        expiresAt: Date().addingTimeInterval(30.0)
+                    )
+                )
+                oobTokenB64 = token.base64EncodedString()
+            }
+
+            return LANEndpointCandidatesPayload(
+                generationID: generation,
+                ttlMS: 15_000,
+                wifiSTA: wifiInfo,
+                candidates: wireCandidates,
+                ltkFingerprintSHA256Prefix: ltkPrefix,
+                oobBootstrapTokenB64: oobTokenB64
+            )
+        }
+    }
+
+    /// Builds and sends `0x16 EndpointCandidates` to `deviceID` over the active session (BLE Bulk or TCP).
+    @discardableResult
+    public func sendEndpointCandidates(to deviceID: String? = nil) -> LANEndpointCandidatesPayload? {
+        let payload = buildEndpointCandidatesPayload(for: deviceID)
+        queue.async { [weak self] in
+            guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID) else { return }
+            self.sendEncryptedFrame(.endpointCandidates(payload), to: peer)
+        }
+        return payload
+    }
+
+    /// Formats a dialable `NWEndpoint.Host` string, appending `%<scope>` for IPv6 Link-Local (`fe80::`) addresses.
+    public static func resolvedHostString(for candidate: LANDirectCandidate) -> String {
+        let trimmedIP = candidate.ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedIP.lowercased().hasPrefix("fe80:"), !trimmedIP.contains("%") else {
+            return trimmedIP
+        }
+        if let scope = candidate.scopeHint?.trimmingCharacters(in: .whitespacesAndNewlines), !scope.isEmpty {
+            if if_nametoindex(scope) != 0 {
+                return "\(trimmedIP)%\(scope)"
+            }
+            let lowerScope = scope.lowercased()
+            if lowerScope.contains("thunderbolt") || lowerScope.contains("bridge") {
+                let bridges = NetworkCandidateEnumerator.enumerateDirectCandidates(tcpPort: candidate.port)
+                    .compactMap(\.scopeInterface)
+                    .filter { $0.lowercased().hasPrefix("bridge") }
+                if let firstBridge = bridges.first {
+                    return "\(trimmedIP)%\(firstBridge)"
+                }
+            }
+        }
+        return trimmedIP
+    }
+
+    /// Maps a `0x16 EndpointCandidates` candidate `kind` string to `TransferBearerKind`.
+    public static func bearerKind(forCandidateKind kind: String) -> TransferBearerKind {
+        switch kind.lowercased() {
+        case DirectInterfaceCandidate.kindUSBThunderboltLL:
+            return .usbThunderboltBridge
+        case "ephemeral_wifi_direct_scc":
+            return .ephemeralWifiDirectSCC
+        default:
+            return .lanDirectUnicast
+        }
+    }
+
+    /// Staggered Happy Eyeballs direct-connect racer (`400ms` default budget, `50ms` stagger).
+    ///
+    /// Dials prioritized TCP candidates (including scoped IPv6 Link-Local `fe80::...%<scope>`),
+    /// keeps the FIRST candidate to finish the full 3-flight encrypted Wire handshake, and
+    /// immediately cancels every losing socket! Zero routing or Wi-Fi mutations (V-02/V-03).
+    public func raceDirectCandidates(
+        _ candidates: [LANDirectCandidate],
+        pairingCode: String? = nil,
+        ltk: Data? = nil,
+        oobBootstrapToken: Data? = nil,
+        budgetMs: Int = 400,
+        staggerMs: Int = 50
+    ) async -> DirectCandidateRaceResult? {
+        let sortedTCPCandidates = candidates
+            .filter { $0.transport.lowercased() == "tcp" && $0.port > 0 }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority > rhs.priority
+                }
+                return lhs.id < rhs.id
+            }
+
+        guard !sortedTCPCandidates.isEmpty else { return nil }
+
+        let resolvedAuth: (mode: LANHandshakeMode, pairSecret: Data)? = {
+            if let ltk, ltk.count == 32 {
+                return (.reconnectWithLTK, ltk)
+            }
+            if let token = oobBootstrapToken, !token.isEmpty {
+                return (.pairWithCode, Self.deriveOOBBootstrapPairSecret(token: token))
+            }
+            if let code = pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+                return (.pairWithCode, LANCryptoPrimitives.derivePairSecret(pairingCode: code))
+            }
+            if let stored = queue.sync(execute: { knownLTKs.values.first }) {
+                return (.reconnectWithLTK, stored)
+            }
+            return nil
+        }()
+
+        guard let auth = resolvedAuth else {
+            emitLog("Tier 2 直连竞速跳过：缺少有效 LTK、一次性 OOB 令牌或配对码。")
+            return nil
+        }
+
+        final class RaceState: @unchecked Sendable {
+            let startUptime = ProcessInfo.processInfo.systemUptime
+            let totalCount: Int
+            var finished = false
+            var failedCount = 0
+            var peers: [PeerConnection] = []
+            var candidateByLinkID: [UUID: LANDirectCandidate] = [:]
+            var scheduledItems: [DispatchWorkItem] = []
+            var budgetTimer: DispatchSourceTimer?
+            var continuation: CheckedContinuation<DirectCandidateRaceResult?, Never>?
+
+            init(totalCount: Int) {
+                self.totalCount = totalCount
+            }
+
+            func cancelPendingScheduleAndTimer() {
+                budgetTimer?.cancel()
+                budgetTimer = nil
+                for item in scheduledItems {
+                    item.cancel()
+                }
+                scheduledItems.removeAll()
+            }
+        }
+
+        let race = RaceState(totalCount: sortedTCPCandidates.count)
+        let effectiveBudgetMs = max(50, budgetMs)
+        let effectiveStaggerMs = max(0, staggerMs)
+
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                race.continuation = continuation
+                self.startHeartbeatTimerLocked()
+
+                func finishRace(winner: PeerConnection?) {
+                    guard !race.finished else { return }
+                    race.finished = true
+                    race.cancelPendingScheduleAndTimer()
+
+                    // Immediately cancel every losing attempt so zero sockets leak.
+                    for attempt in race.peers {
+                        attempt.onRaceEstablished = nil
+                        attempt.onRaceFailed = nil
+                        if attempt !== winner {
+                            attempt.tcpConnection?.stateUpdateHandler = nil
+                            attempt.tcpConnection?.cancel()
+                            self.connectionsByLinkID.removeValue(forKey: attempt.linkID)
+                        }
+                    }
+                    race.peers.removeAll()
+
+                    let result: DirectCandidateRaceResult?
+                    if let winner,
+                       let winCandidate = race.candidateByLinkID[winner.linkID],
+                       let peerID = winner.peerIDString {
+                        let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - race.startUptime) * 1000.0)
+                        result = DirectCandidateRaceResult(
+                            winnerCandidate: winCandidate,
+                            peerID: peerID,
+                            bearerKind: winner.bearerKind,
+                            elapsedMilliseconds: elapsedMs
+                        )
+                        self.onPeerBearerChanged?(peerID, winner.bearerKind)
+                        self.emitLog(
+                            "Tier 2 Happy Eyeballs 直连胜出：\(winCandidate.id)（\(winner.bearerKind.localizedDisplayLabel)，耗时 \(Int(elapsedMs.rounded())) ms）"
+                        )
+                    } else {
+                        result = nil
+                    }
+
+                    let cont = race.continuation
+                    race.continuation = nil
+                    cont?.resume(returning: result)
+                }
+
+                // Arm hard total budget timer (default 400ms).
+                let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                timer.schedule(deadline: .now() + .milliseconds(effectiveBudgetMs))
+                timer.setEventHandler {
+                    finishRace(winner: nil)
+                }
+                timer.resume()
+                race.budgetTimer = timer
+
+                // Launch candidates staggered by `effectiveStaggerMs` (default 50ms).
+                for (index, candidate) in sortedTCPCandidates.enumerated() {
+                    let launchBlock = DispatchWorkItem { [weak self] in
+                        guard let self, !race.finished else { return }
+                        let hostStr = Self.resolvedHostString(for: candidate)
+                        guard !hostStr.isEmpty,
+                              let nwPort = NWEndpoint.Port(rawValue: candidate.port),
+                              let handshake = try? LANClientHandshake(clientDeviceID: self.localDeviceID, mode: auth.mode) else {
+                            race.failedCount += 1
+                            if race.failedCount >= race.totalCount {
+                                finishRace(winner: nil)
+                            }
+                            return
+                        }
+
+                        let params = Self.makeTCPParameters()
+                        let connection = NWConnection(host: NWEndpoint.Host(hostStr), port: nwPort, using: params)
+                        let peer = PeerConnection(
+                            connection: connection,
+                            phase: .awaitingServerHello(handshake, pairSecret: auth.pairSecret, host: hostStr, port: candidate.port),
+                            defaultName: hostStr,
+                            bearerKind: Self.bearerKind(forCandidateKind: candidate.kind)
+                        )
+                        race.peers.append(peer)
+                        race.candidateByLinkID[peer.linkID] = candidate
+                        self.connectionsByLinkID[peer.linkID] = peer
+
+                        peer.onRaceEstablished = { establishedPeer in
+                            finishRace(winner: establishedPeer)
+                        }
+                        peer.onRaceFailed = { _ in
+                            guard !race.finished else { return }
+                            race.failedCount += 1
+                            if race.failedCount >= race.totalCount {
+                                finishRace(winner: nil)
+                            }
+                        }
+
+                        connection.stateUpdateHandler = { [weak self, weak peer] connState in
+                            guard let self, let peer else { return }
+                            switch connState {
+                            case .ready:
+                                do {
+                                    let helloBytes = try handshake.clientHello.encode()
+                                    let framed = try LANRecordFramer.frameRecord(helloBytes)
+                                    self.sendRawBytes(framed, on: peer)
+                                    self.receiveNextChunk(from: peer)
+                                } catch {
+                                    self.closePeer(peer, reason: "直连握手发送失败：\(error.localizedDescription)")
+                                }
+                            case .failed(let error):
+                                self.closePeer(peer, reason: "候选直连失败：\(error.localizedDescription)")
+                            case .cancelled:
+                                self.unregisterPeerLocked(peer)
+                            default:
+                                break
+                            }
+                        }
+                        connection.start(queue: self.queue)
+                    }
+
+                    race.scheduledItems.append(launchBlock)
+                    if index == 0 || effectiveStaggerMs == 0 {
+                        self.queue.async(execute: launchBlock)
+                    } else {
+                        self.queue.asyncAfter(
+                            deadline: .now() + .milliseconds(index * effectiveStaggerMs),
+                            execute: launchBlock
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tier 3 `0x17 ChannelUpgrade` Helper
+
+    /// Sends an encrypted `0x17 ChannelUpgrade` frame to `deviceID`.
+    public func sendChannelUpgrade(_ frame: LANChannelUpgradeFrame, to deviceID: String? = nil) {
+        queue.async { [weak self] in
+            guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID) else { return }
+            self.sendEncryptedFrame(.channelUpgrade(frame), to: peer)
+        }
+    }
+
+    /// Sends an explicit encrypted Wire frame to `deviceID` (useful for protocol tests and control extensions).
+    public func sendWireFrame(_ frame: LANWireFrame, to deviceID: String? = nil) {
+        queue.async { [weak self] in
+            guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID) else { return }
+            self.sendEncryptedFrame(frame, to: peer)
         }
     }
 
@@ -249,10 +985,12 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             createdListener = try NWListener(using: params)
         }
 
-        createdListener.service = NWListener.Service(
-            name: nameToAdvertise,
-            type: LANWireProtocolConstants.bonjourServiceType
-        )
+        if portToBind > 0 {
+            createdListener.service = NWListener.Service(
+                name: nameToAdvertise,
+                type: LANWireProtocolConstants.bonjourServiceType
+            )
+        }
 
         queue.async { [weak self, createdListener] in
             guard let self else { return }
@@ -318,13 +1056,16 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         releaseAll()
         queue.async { [weak self] in
             guard let self else { return }
-            let peers = Array(self.connectionsByObjID.values)
+            let peers = Array(self.connectionsByLinkID.values)
             for peer in peers {
-                peer.cleanupOpenTransfers()
-                peer.connection.stateUpdateHandler = nil
-                peer.connection.cancel()
+                peer.closeOpenFileHandlesPreservingPartFiles()
+                peer.tcpConnection?.stateUpdateHandler = nil
+                peer.tcpConnection?.cancel()
             }
-            self.connectionsByObjID.removeAll()
+            for blePeer in self.bleBulkPeersByID.values {
+                blePeer.closeOpenFileHandlesPreservingPartFiles()
+            }
+            self.connectionsByLinkID.removeAll()
             self.establishedByPeerID.removeAll()
             self.connectedOrder.removeAll()
             self.publishPeersSnapshotLocked()
@@ -377,7 +1118,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 phase: .awaitingServerHello(handshake, pairSecret: pairSecret, host: trimmedHost, port: port),
                 defaultName: trimmedHost
             )
-            self.connectionsByObjID[peer.connectionID] = peer
+            self.connectionsByLinkID[peer.linkID] = peer
             self.startHeartbeatTimerLocked()
 
             connection.stateUpdateHandler = { [weak self, weak peer] connState in
@@ -404,7 +1145,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         }
     }
 
-    // MARK: - HID Report Transmission
+    // MARK: - HID Report Transmission (TCP LAN Only — BLE HID stays on P0 0x1812 HOGP)
 
     public func sendKeyboardReport(_ report: KeyboardReport) {
         queue.async { [weak self] in
@@ -471,7 +1212,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         }
     }
 
-    // MARK: - Windows LAN High-Res Pointer, Edge Sync, Clipboard & File Transfer
+    // MARK: - Windows High-Res Pointer, Edge Sync, Clipboard & Resumable File Transfer
 
     /// Sends a 10-byte high-resolution relative pointer + smooth scroll report (`0x22`).
     public func sendHighResPointer(
@@ -520,7 +1261,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         }
     }
 
-    /// Announces or inlines a UTF-8 clipboard payload to `deviceID` (or the active primary LAN peer).
+    /// Announces or inlines a UTF-8 clipboard payload to `deviceID` (Tier 2 TCP or Tier 1 BLE Bulk).
     public func sendClipboardText(_ text: String, to deviceID: String? = nil) {
         let utf8 = Data(text.utf8)
         guard !utf8.isEmpty, UInt64(utf8.count) <= Self.maxClipboardBytes else { return }
@@ -542,27 +1283,59 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     }
 
     /// Stages a PNG clipboard image and announces a `ClipboardTicket` so the Windows peer pulls it on demand.
+    /// When sending over Tier 1 BLE Bulk, automatically optimizes the image via `PayloadCompression.compressClipboardImageForBLE`.
     public func sendClipboardPNG(_ pngData: Data, to deviceID: String? = nil) {
         guard !pngData.isEmpty, UInt64(pngData.count) <= Self.maxClipboardBytes else { return }
         queue.async { [weak self] in
             guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID) else { return }
             let ticketUUID = UUID()
-            self.storeOutboundClipboardLocked(ticketID: ticketUUID, mimeType: "image/png", data: pngData)
-            let payload = LANClipboardTicketPayload(
-                ticketID: ticketUUID.uuidString,
-                mimeTypes: ["image/png"],
-                byteLength: UInt64(pngData.count),
-                inlineUTF8: nil
-            )
-            self.sendEncryptedFrame(.clipboardTicket(payload), to: peer)
+
+            if peer.isBLEBulk {
+                let optimized = PayloadCompression.compressClipboardImageForBLE(pngData)
+                self.storeOutboundClipboardLocked(
+                    ticketID: ticketUUID,
+                    mimeType: optimized.mimeType,
+                    data: optimized.data
+                )
+                let advertisedMimes = optimized.mimeType == "image/png"
+                    ? ["image/png"]
+                    : [optimized.mimeType, "image/png"]
+                let payload = LANClipboardTicketPayload(
+                    ticketID: ticketUUID.uuidString,
+                    mimeTypes: advertisedMimes,
+                    byteLength: UInt64(optimized.data.count),
+                    inlineUTF8: nil,
+                    originalByteLength: UInt64(pngData.count),
+                    compression: optimized.compression
+                )
+                self.sendEncryptedFrame(.clipboardTicket(payload), to: peer)
+            } else {
+                self.storeOutboundClipboardLocked(ticketID: ticketUUID, mimeType: "image/png", data: pngData)
+                let payload = LANClipboardTicketPayload(
+                    ticketID: ticketUUID.uuidString,
+                    mimeTypes: ["image/png"],
+                    byteLength: UInt64(pngData.count),
+                    inlineUTF8: nil
+                )
+                self.sendEncryptedFrame(.clipboardTicket(payload), to: peer)
+            }
         }
     }
 
-    /// Streams a local file to `deviceID` (or the active primary LAN peer) with SHA-256 verification.
-    public func sendFile(at fileURL: URL, to deviceID: String? = nil) {
+    /// Streams a local file to `deviceID` (Tier 2 TCP or Tier 1 BLE Bulk) with Wire v1.1 LZ4 chunk
+    /// compression, SHA-256 verification, and 57-byte `FileAck(status=0x03)` mid-transfer resume support.
+    @discardableResult
+    public func sendFile(
+        at fileURL: URL,
+        to deviceID: String? = nil,
+        transferID: UUID = UUID(),
+        waitForResumeAckMs: Int = 0,
+        maxBytesToSend: UInt64? = nil
+    ) -> UUID {
         queue.async { [weak self] in
-            guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID) else {
-                self?.emitLog("局域网发送文件失败：未找到已连接的 Windows 助手。")
+            guard let self, let peer = self.resolveSinglePeerLocked(deviceID: deviceID),
+                  let resolvedPeerID = peer.peerIDString else {
+                self?.emitLog("发送文件失败：未找到已连接的 Windows 助手（TCP 或 BLE Bulk）。")
                 return
             }
 
@@ -582,45 +1355,120 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 }
 
                 let sha256Hex = try Self.computeFileSHA256Hex(at: fileURL)
-                let transferID = UUID()
+                let chunkSize = peer.isBLEBulk ? Self.bleStreamChunkSize : Self.tcpStreamChunkSize
+                let peerSupportsLZ4 = peer.capabilities.contains("lz4")
+                let useLZ4 = peerSupportsLZ4 && PayloadCompression.shouldCompressFile(filename: filename)
+
                 let offer = LANFileOfferPayload(
                     transferID: transferID.uuidString,
                     filename: filename,
                     totalBytes: fileSize,
-                    sha256Hex: sha256Hex
+                    sha256Hex: sha256Hex,
+                    resumeOffset: 0,
+                    chunkSize: UInt32(chunkSize),
+                    compression: useLZ4 ? ChunkCompressionAlgorithm.lz4.rawValue : ChunkCompressionAlgorithm.none.rawValue,
+                    contentMime: Self.inferredMimeType(forFilename: filename)
                 )
+
+                var outbound = OutboundFileTransfer(
+                    transferID: transferID,
+                    fileURL: fileURL,
+                    filename: filename,
+                    fileSize: fileSize,
+                    sha256Hex: sha256Hex,
+                    peerID: resolvedPeerID,
+                    chunkSize: chunkSize,
+                    useLZ4: useLZ4,
+                    maxBytesToSend: maxBytesToSend,
+                    hasStartedStreaming: false,
+                    isFinished: false,
+                    fallbackTimer: nil
+                )
+
+                if let previous = self.outboundFiles.removeValue(forKey: transferID) {
+                    previous.fallbackTimer?.cancel()
+                }
+                self.outboundFiles[transferID] = outbound
                 self.sendEncryptedFrame(.fileOffer(offer), to: peer)
 
-                let handle = try FileHandle(forReadingFrom: fileURL)
-                defer { try? handle.close() }
-
-                var seq: UInt32 = 0
-                var sentBytes: UInt64 = 0
-                if fileSize == 0 {
-                    let finalFrame = LANWireFrame.fileChunk(
-                        transferID: transferID,
-                        seq: 0,
-                        isFinal: true,
-                        data: Data()
-                    )
-                    self.sendEncryptedFrame(finalFrame, to: peer)
-                } else {
-                    while sentBytes < fileSize {
-                        guard let chunk = try handle.read(upToCount: Self.streamChunkSize), !chunk.isEmpty else { break }
-                        sentBytes += UInt64(chunk.count)
-                        let isFinal = sentBytes >= fileSize
-                        let frame = LANWireFrame.fileChunk(
+                if waitForResumeAckMs > 0 {
+                    let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                    timer.schedule(deadline: .now() + .milliseconds(waitForResumeAckMs))
+                    timer.setEventHandler { [weak self] in
+                        guard let self,
+                              let pending = self.outboundFiles[transferID],
+                              !pending.hasStartedStreaming,
+                              !pending.isFinished,
+                              let currentPeer = self.resolveSinglePeerLocked(deviceID: pending.peerID) else {
+                            return
+                        }
+                        self.streamOutboundFileLocked(
                             transferID: transferID,
-                            seq: seq,
-                            isFinal: isFinal,
-                            data: chunk
+                            fromOffset: 0,
+                            sendResumeSyncOnFirstChunk: false,
+                            to: currentPeer
                         )
-                        self.sendEncryptedFrame(frame, to: peer)
-                        seq &+= 1
                     }
+                    timer.resume()
+                    outbound.fallbackTimer = timer
+                    self.outboundFiles[transferID] = outbound
+                } else {
+                    self.streamOutboundFileLocked(
+                        transferID: transferID,
+                        fromOffset: 0,
+                        sendResumeSyncOnFirstChunk: false,
+                        to: peer
+                    )
                 }
             } catch {
-                self.emitLog("局域网发送文件失败（\(filename)）：\(error.localizedDescription)")
+                self.emitLog("发送文件失败（\(filename)）：\(error.localizedDescription)")
+            }
+        }
+        return transferID
+    }
+
+    /// Re-offers an interrupted file transfer using its original `transferID`, waiting up to
+    /// `negotiationTimeoutMs` for a 57-byte `FileAck(status=0x03)` resume point before falling back to offset 0.
+    @discardableResult
+    public func resumeFile(
+        at fileURL: URL,
+        transferID: UUID,
+        to deviceID: String? = nil,
+        negotiationTimeoutMs: Int = 300
+    ) -> UUID {
+        sendFile(
+            at: fileURL,
+            to: deviceID,
+            transferID: transferID,
+            waitForResumeAckMs: max(20, negotiationTimeoutMs),
+            maxBytesToSend: nil
+        )
+    }
+
+    /// Immediately cancels an in-progress inbound file transfer and deletes its `.btscreen-part-<uuid>` file (V-06).
+    public func cancelInboundFileTransfer(_ transferID: UUID, peerID: String? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let targetPeers: [PeerConnection]
+            if let peerID, let exact = self.resolveSinglePeerLocked(deviceID: peerID) {
+                targetPeers = [exact]
+            } else {
+                targetPeers = Array(self.establishedByPeerID.values) + Array(self.bleBulkPeersByID.values)
+            }
+
+            var deletedPart = false
+            for peer in targetPeers {
+                if let transfer = peer.inboundFiles.removeValue(forKey: transferID) {
+                    try? transfer.handle.close()
+                    try? FileManager.default.removeItem(at: transfer.partURL)
+                    self.sendEncryptedFrame(.fileAck(transferID: transferID, status: LANWireProtocolConstants.fileAckStatusRejected), to: peer)
+                    deletedPart = true
+                }
+            }
+            if !deletedPart {
+                let orphanPartURL = self.resolvedDownloadDirectory()
+                    .appendingPathComponent(".btscreen-part-\(transferID.uuidString)")
+                try? FileManager.default.removeItem(at: orphanPartURL)
             }
         }
     }
@@ -661,7 +1509,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
 
     private func handleIncomingConnection(_ connection: NWConnection) {
         let peer = PeerConnection(connection: connection, phase: .awaitingClientHello)
-        connectionsByObjID[peer.connectionID] = peer
+        connectionsByLinkID[peer.linkID] = peer
 
         connection.stateUpdateHandler = { [weak self, weak peer] connState in
             guard let self, let peer else { return }
@@ -680,7 +1528,8 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     }
 
     private func receiveNextChunk(from peer: PeerConnection) {
-        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak peer] content, _, isComplete, error in
+        guard let conn = peer.tcpConnection else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak peer] content, _, isComplete, error in
             guard let self, let peer else { return }
             if let data = content, !data.isEmpty {
                 peer.lastActivityUptime = ProcessInfo.processInfo.systemUptime
@@ -761,10 +1610,18 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             peer.phase = .established(session)
             registerEstablishedPeerLocked(peer)
             sendLocalDeviceInfo(to: peer)
+            if let raceHook = peer.onRaceEstablished {
+                peer.onRaceEstablished = nil
+                peer.onRaceFailed = nil
+                raceHook(peer)
+            }
 
         case .established(let session):
             let frame = try session.openFrame(recordBody)
             handleEncryptedFrame(frame, from: peer)
+
+        case .bleBulkEstablished:
+            break
         }
     }
 
@@ -789,16 +1646,27 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 try sendPlaintextFrameAndClose(.serverHello(errHello), on: peer, reason: "配对尝试过多已限流")
                 return
             }
-            let activeCode = withLock { _currentPairingCode }
-            guard !activeCode.isEmpty else {
-                let errHello = LANServerHandshake.makeErrorServerHello(
-                    serverDeviceID: localDeviceID,
-                    status: .pairingNotActive
-                )
-                try sendPlaintextFrameAndClose(.serverHello(errHello), on: peer, reason: "当前未开启配对")
-                return
+
+            // Check single-use 30s OOB bootstrap token scoped to this client first (§3.2).
+            let clientKey = hello.clientDeviceID.uuidString.uppercased()
+            pruneExpiredOOBBootstrapTokensLocked(now: Date())
+            if let oobIdx = activeOOBBootstrapTokens.firstIndex(where: {
+                $0.peerIDNormalized == nil || $0.peerIDNormalized == clientKey
+            }) {
+                let entry = activeOOBBootstrapTokens.remove(at: oobIdx)
+                pairSecret = entry.pairSecret
+            } else {
+                let activeCode = withLock { _currentPairingCode }
+                guard !activeCode.isEmpty else {
+                    let errHello = LANServerHandshake.makeErrorServerHello(
+                        serverDeviceID: localDeviceID,
+                        status: .pairingNotActive
+                    )
+                    try sendPlaintextFrameAndClose(.serverHello(errHello), on: peer, reason: "当前未开启配对")
+                    return
+                }
+                pairSecret = LANCryptoPrimitives.derivePairSecret(pairingCode: activeCode)
             }
-            pairSecret = LANCryptoPrimitives.derivePairSecret(pairingCode: activeCode)
 
         case .reconnectWithLTK:
             let key = hello.clientDeviceID.uuidString.uppercased()
@@ -849,8 +1717,13 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             }
             peer.targetOS = info.os.lowercased() == "windows" ? .windows : .ios
             peer.remoteDisplays = info.displays
-            publishPeersSnapshotLocked()
-            emitLog("已接收 \(peer.deviceName) 显示器拓扑（\(info.displays.count) 块屏幕）")
+            peer.protocolMinor = info.effectiveProtocolMinor
+            peer.capabilities = Set(info.capabilities ?? [])
+            if !peer.isBLEBulk {
+                publishPeersSnapshotLocked()
+            }
+            onPeerDeviceInfoReceived?(peerID, info)
+            emitLog("已接收 \(peer.deviceName) 能力与显示器拓扑（v1.\(peer.protocolMinor)，\(info.displays.count) 块屏幕）")
 
         case .heartbeatPing(let timestampMS):
             sendEncryptedFrame(.heartbeatPong(timestampMS: timestampMS), to: peer)
@@ -864,14 +1737,30 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         case .enterEdge, .keyboard, .pointer, .pointerHighRes, .consumer, .releaseAll:
             onRemoteInputEvent?(peerID, frame)
 
+        case .endpointCandidates(let payload):
+            peer.remoteCandidatesPayload = payload
+            peer.remoteCandidatesExpiresAt = Date().addingTimeInterval(Double(max(1000, payload.ttlMS)) / 1000.0)
+            onRemoteEndpointCandidatesReceived?(peerID, payload)
+            emitLog("收到对端候选直连地址表（\(payload.candidates.count) 条候选，generation=\(payload.generationID)）")
+
+        case .channelUpgrade(let upgrade):
+            handleIncomingChannelUpgrade(upgrade, from: peer, peerID: peerID)
+
         case .clipboardTicket(let ticket):
             handleIncomingClipboardTicket(ticket, from: peer, peerID: peerID)
 
         case .clipboardPullRequest(let request):
             handleIncomingClipboardPullRequest(request, from: peer)
 
-        case .clipboardChunk(let ticketID, _, let isFinal, let chunkData, _):
-            handleIncomingClipboardChunk(ticketID: ticketID, isFinal: isFinal, data: chunkData, from: peer, peerID: peerID)
+        case .clipboardChunk(let ticketID, _, let isFinal, let chunkData, let flags):
+            handleIncomingClipboardChunk(
+                ticketID: ticketID,
+                isFinal: isFinal,
+                data: chunkData,
+                flags: flags,
+                from: peer,
+                peerID: peerID
+            )
 
         case .clipboardAck:
             break
@@ -879,23 +1768,89 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         case .fileOffer(let offer):
             handleIncomingFileOffer(offer, from: peer)
 
-        case .fileChunk(let transferID, _, let isFinal, let chunkData, _):
-            handleIncomingFileChunk(transferID: transferID, isFinal: isFinal, data: chunkData, from: peer, peerID: peerID)
+        case .fileChunk(let transferID, _, let isFinal, let chunkData, let flags):
+            handleIncomingFileChunk(
+                transferID: transferID,
+                isFinal: isFinal,
+                data: chunkData,
+                flags: flags,
+                from: peer,
+                peerID: peerID
+            )
 
-        case .fileAck(let transferID, let status, _, _):
-            if status != 0 {
-                emitLog("远端文件接收返回异常状态（transfer=\(transferID.uuidString.prefix(8)), status=\(status)）")
-            }
-
-        case .endpointCandidates, .channelUpgrade:
-            break
+        case .fileAck(let transferID, let status, let confirmedOffset, let partialSHA256):
+            handleIncomingFileAck(
+                transferID: transferID,
+                status: status,
+                confirmedOffset: confirmedOffset,
+                partialSHA256: partialSHA256,
+                from: peer,
+                peerID: peerID
+            )
 
         case .clientHello, .serverHello, .clientAuth:
             break
         }
     }
 
-    // MARK: - Clipboard & File Handlers (Queue-Confined)
+    // MARK: - Tier 3 Channel Upgrade Single-Radio Zero-Drop Guard (Queue-Confined)
+
+    private func handleIncomingChannelUpgrade(
+        _ upgrade: LANChannelUpgradeFrame,
+        from peer: PeerConnection,
+        peerID: String
+    ) {
+        switch upgrade.action {
+        case .req:
+            let reqBody = try? upgrade.decodeReqBody()
+            let localSTA = wifiSTAStatusProvider()
+            let guardDecision = SingleRadioGuardDecision.evaluateTier3Upgrade(localSTA: localSTA)
+
+            switch guardDecision {
+            case .blockedSingleRadioDropRisk(let reason):
+                let ack = LANChannelUpgradeAckBody(
+                    status: "rejected_single_radio_drop",
+                    operatingChannel: localSTA.channelNumber,
+                    sccLocked: false
+                )
+                if let ackFrame = try? LANChannelUpgradeFrame(ack: ack, upgradeUUID: upgrade.upgradeUUID) {
+                    sendEncryptedFrame(.channelUpgrade(ackFrame), to: peer)
+                }
+                emitLog(reason)
+
+            case .allowed:
+                if reqBody?.canJoinWithoutDrop == false {
+                    let ack = LANChannelUpgradeAckBody(
+                        status: "rejected_single_radio_drop",
+                        operatingChannel: localSTA.channelNumber,
+                        sccLocked: false
+                    )
+                    if let ackFrame = try? LANChannelUpgradeFrame(ack: ack, upgradeUUID: upgrade.upgradeUUID) {
+                        sendEncryptedFrame(.channelUpgrade(ackFrame), to: peer)
+                    }
+                    emitLog("对端声明单射频不可无损切换，已返回 rejected_single_radio_drop。")
+                } else {
+                    let ack = LANChannelUpgradeAckBody(
+                        status: "accepted",
+                        operatingChannel: reqBody?.localSTAChannel,
+                        sccLocked: true,
+                        port: listeningPort > 0 ? listeningPort : withLock { _configuredPort },
+                        idleTeardownSec: 5
+                    )
+                    if let ackFrame = try? LANChannelUpgradeFrame(ack: ack, upgradeUUID: upgrade.upgradeUUID) {
+                        sendEncryptedFrame(.channelUpgrade(ackFrame), to: peer)
+                    }
+                    emitLog("单射频零断网审计通过（当前无关联 Wi‑Fi STA），允许通道升级协商。")
+                }
+            }
+            onChannelUpgradeEvent?(peerID, upgrade)
+
+        case .ack, .ready, .teardown:
+            onChannelUpgradeEvent?(peerID, upgrade)
+        }
+    }
+
+    // MARK: - Clipboard & Resumable Compressed File Handlers (Queue-Confined)
 
     private func handleIncomingClipboardTicket(
         _ ticket: LANClipboardTicketPayload,
@@ -914,7 +1869,11 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         }
 
         let preferredMime: String?
-        if ticket.mimeTypes.contains("image/png") {
+        if ticket.mimeTypes.contains("image/webp") {
+            preferredMime = "image/webp"
+        } else if ticket.mimeTypes.contains("image/jpeg") {
+            preferredMime = "image/jpeg"
+        } else if ticket.mimeTypes.contains("image/png") {
             preferredMime = "image/png"
         } else if ticket.mimeTypes.contains("text/plain") {
             preferredMime = "text/plain"
@@ -943,6 +1902,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             return
         }
 
+        let chunkSize = peer.isBLEBulk ? Self.bleStreamChunkSize : Self.tcpStreamChunkSize
         let total = entry.data.count
         var offset = 0
         var seq: UInt32 = 0
@@ -951,7 +1911,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             return
         }
         while offset < total {
-            let end = min(offset + Self.streamChunkSize, total)
+            let end = min(offset + chunkSize, total)
             let slice = Data(entry.data[(entry.data.startIndex + offset)..<(entry.data.startIndex + end)])
             let isFinal = end >= total
             sendEncryptedFrame(
@@ -967,16 +1927,32 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         ticketID: UUID,
         isFinal: Bool,
         data: Data,
+        flags: UInt8,
         from peer: PeerConnection,
         peerID: String
     ) {
         guard var buffer = peer.inboundClipboards[ticketID] else { return }
-        if UInt64(buffer.data.count + data.count) > Self.maxClipboardBytes {
+
+        let decodedBytes: Data
+        let compressionAlg = LANWireFrame.chunkCompressionAlgorithm(fromFlags: flags)
+        if compressionAlg != .none {
+            do {
+                decodedBytes = try PayloadCompression.decompressChunk(data, algorithm: compressionAlg)
+            } catch {
+                peer.inboundClipboards.removeValue(forKey: ticketID)
+                sendEncryptedFrame(.clipboardAck(ticketID: ticketID, status: 1), to: peer)
+                return
+            }
+        } else {
+            decodedBytes = data
+        }
+
+        if UInt64(buffer.data.count + decodedBytes.count) > Self.maxClipboardBytes {
             peer.inboundClipboards.removeValue(forKey: ticketID)
             sendEncryptedFrame(.clipboardAck(ticketID: ticketID, status: 1), to: peer)
             return
         }
-        buffer.data.append(data)
+        buffer.data.append(decodedBytes)
         if isFinal {
             peer.inboundClipboards.removeValue(forKey: ticketID)
             sendEncryptedFrame(.clipboardAck(ticketID: ticketID, status: 0), to: peer)
@@ -986,6 +1962,9 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 }
             } else if buffer.mimeType == "image/png" {
                 onRemoteClipboardReceived?(peerID, nil, buffer.data)
+            } else if buffer.mimeType == "image/webp" || buffer.mimeType == "image/jpeg" {
+                let pngBytes = Self.transcodeImageToPNG(buffer.data) ?? buffer.data
+                onRemoteClipboardReceived?(peerID, nil, pngBytes)
             }
         } else {
             peer.inboundClipboards[ticketID] = buffer
@@ -996,19 +1975,75 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         guard let transferUUID = UUID(uuidString: offer.transferID) else { return }
         let sanitized = Self.sanitizedFilename(offer.filename)
         guard !sanitized.isEmpty, offer.totalBytes <= Self.maxFileBytes else {
-            sendEncryptedFrame(.fileAck(transferID: transferUUID, status: 1), to: peer)
+            sendEncryptedFrame(.fileAck(transferID: transferUUID, status: LANWireProtocolConstants.fileAckStatusRejected), to: peer)
             return
         }
 
+        // If an earlier open handle for the same transferID existed on this peer, close it before inspecting disk.
+        if let existingOpen = peer.inboundFiles.removeValue(forKey: transferUUID) {
+            try? existingOpen.handle.close()
+        }
+
         do {
-            let destDir = Self.defaultDownloadDirectory()
+            let destDir = resolvedDownloadDirectory()
             try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let tempURL = destDir.appendingPathComponent(".btscreen-tmp-\(transferUUID.uuidString)")
-            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: tempURL)
+            let partURL = destDir.appendingPathComponent(".btscreen-part-\(transferUUID.uuidString)")
+            let fm = FileManager.default
+
+            if fm.fileExists(atPath: partURL.path),
+               let attrs = try? fm.attributesOfItem(atPath: partURL.path),
+               let existingSize = (attrs[.size] as? NSNumber)?.uint64Value,
+               existingSize > 0,
+               existingSize <= offer.totalBytes {
+
+                let (prefixHasher, partialDigest) = try Self.hashPrefix(of: partURL, byteCount: existingSize)
+
+                if existingSize == offer.totalBytes {
+                    let actualHex = partialDigest.map { String(format: "%02x", $0) }.joined()
+                    if actualHex.caseInsensitiveCompare(offer.sha256Hex) == .orderedSame {
+                        let finalURL = Self.uniqueDestinationURL(in: destDir, filename: sanitized)
+                        try fm.moveItem(at: partURL, to: finalURL)
+                        sendEncryptedFrame(.fileAck(transferID: transferUUID, status: LANWireProtocolConstants.fileAckStatusOK), to: peer)
+                        if let peerID = peer.peerIDString {
+                            onRemoteFileReceived?(peerID, finalURL)
+                        }
+                        return
+                    }
+                    // Full-size stale .part with mismatched hash: remove and restart clean.
+                    try? fm.removeItem(at: partURL)
+                } else {
+                    let handle = try FileHandle(forUpdating: partURL)
+                    try handle.seek(toOffset: existingSize)
+                    peer.inboundFiles[transferUUID] = InboundFileTransfer(
+                        offer: offer,
+                        partURL: partURL,
+                        finalFilename: sanitized,
+                        handle: handle,
+                        hasher: prefixHasher,
+                        receivedBytes: existingSize
+                    )
+                    // Reply with 57-byte payload (`status=0x03`, `confirmedOffset`, `partialSHA256`) per §5.2.4!
+                    sendEncryptedFrame(
+                        .fileAck(
+                            transferID: transferUUID,
+                            status: LANWireProtocolConstants.fileAckStatusResumeAccepted,
+                            confirmedOffset: existingSize,
+                            partialSHA256: partialDigest
+                        ),
+                        to: peer
+                    )
+                    emitLog("检测到断点续传缓存（\(sanitized)，已确认 \(existingSize)/\(offer.totalBytes) 字节），已回传 FileAck(3)")
+                    return
+                }
+            } else if fm.fileExists(atPath: partURL.path) {
+                try? fm.removeItem(at: partURL)
+            }
+
+            fm.createFile(atPath: partURL.path, contents: nil)
+            let handle = try FileHandle(forUpdating: partURL)
             peer.inboundFiles[transferUUID] = InboundFileTransfer(
                 offer: offer,
-                tempURL: tempURL,
+                partURL: partURL,
                 finalFilename: sanitized,
                 handle: handle,
                 hasher: SHA256(),
@@ -1016,7 +2051,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             )
         } catch {
             emitLog("准备接收文件失败（\(sanitized)）：\(error.localizedDescription)")
-            sendEncryptedFrame(.fileAck(transferID: transferUUID, status: 1), to: peer)
+            sendEncryptedFrame(.fileAck(transferID: transferUUID, status: LANWireProtocolConstants.fileAckStatusRejected), to: peer)
         }
     }
 
@@ -1024,31 +2059,92 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         transferID: UUID,
         isFinal: Bool,
         data: Data,
+        flags: UInt8,
         from peer: PeerConnection,
         peerID: String
     ) {
         guard var transfer = peer.inboundFiles[transferID] else { return }
-        let nextTotal = transfer.receivedBytes + UInt64(data.count)
+
+        // 1. Handle CHUNK_FLAG_RESUME_SYNC (8-byte BE byte_offset prefix, §5.2.3).
+        var payloadAfterSync = data
+        if (flags & LANWireProtocolConstants.chunkFlagResumeSync) != 0 {
+            do {
+                let (byteOffset, body) = try LANWireFrame.decodeResumeSyncPayload(data)
+                if byteOffset == 0 && transfer.receivedBytes > 0 {
+                    try transfer.handle.truncate(atOffset: 0)
+                    try transfer.handle.seek(toOffset: 0)
+                    transfer.hasher = SHA256()
+                    transfer.receivedBytes = 0
+                } else if byteOffset != transfer.receivedBytes {
+                    abortInboundTransferAndDeletePart(
+                        transferID: transferID,
+                        transfer: transfer,
+                        peer: peer,
+                        status: LANWireProtocolConstants.fileAckStatusChecksumMismatch,
+                        logMessage: "断点续传偏移不匹配（expected=\(transfer.receivedBytes), got=\(byteOffset)），已删除 .part 缓存"
+                    )
+                    return
+                }
+                payloadAfterSync = body
+            } catch {
+                abortInboundTransferAndDeletePart(
+                    transferID: transferID,
+                    transfer: transfer,
+                    peer: peer,
+                    status: LANWireProtocolConstants.fileAckStatusChecksumMismatch,
+                    logMessage: "续传对齐头解码失败，已删除 .part 缓存：\(error.localizedDescription)"
+                )
+                return
+            }
+        }
+
+        // 2. Decompress chunk if CHUNK_FLAG_COMPRESSED_LZ4 or CHUNK_FLAG_COMPRESSED_LZFSE is set.
+        let rawChunkData: Data
+        let compressionAlg = LANWireFrame.chunkCompressionAlgorithm(fromFlags: flags)
+        if compressionAlg != .none {
+            do {
+                rawChunkData = try PayloadCompression.decompressChunk(payloadAfterSync, algorithm: compressionAlg)
+            } catch {
+                abortInboundTransferAndDeletePart(
+                    transferID: transferID,
+                    transfer: transfer,
+                    peer: peer,
+                    status: LANWireProtocolConstants.fileAckStatusChecksumMismatch,
+                    logMessage: "文件分块解压失败（\(transfer.finalFilename)），已立即删除 .part 缓存：\(error.localizedDescription)"
+                )
+                return
+            }
+        } else {
+            rawChunkData = payloadAfterSync
+        }
+
+        // 3. Validate bounds and write bytes to `.btscreen-part-<uuid>`.
+        let nextTotal = transfer.receivedBytes + UInt64(rawChunkData.count)
         guard nextTotal <= Self.maxFileBytes, nextTotal <= transfer.offer.totalBytes else {
-            try? transfer.handle.close()
-            try? FileManager.default.removeItem(at: transfer.tempURL)
-            peer.inboundFiles.removeValue(forKey: transferID)
-            sendEncryptedFrame(.fileAck(transferID: transferID, status: 1), to: peer)
+            abortInboundTransferAndDeletePart(
+                transferID: transferID,
+                transfer: transfer,
+                peer: peer,
+                status: LANWireProtocolConstants.fileAckStatusRejected,
+                logMessage: "接收文件大小超限（\(transfer.finalFilename)），已立即删除 .part 缓存"
+            )
             return
         }
 
-        if !data.isEmpty {
+        if !rawChunkData.isEmpty {
             do {
-                try transfer.handle.write(contentsOf: data)
+                try transfer.handle.write(contentsOf: rawChunkData)
             } catch {
-                try? transfer.handle.close()
-                try? FileManager.default.removeItem(at: transfer.tempURL)
-                peer.inboundFiles.removeValue(forKey: transferID)
-                sendEncryptedFrame(.fileAck(transferID: transferID, status: 1), to: peer)
-                emitLog("写入接收文件失败（\(transfer.finalFilename)）：\(error.localizedDescription)")
+                abortInboundTransferAndDeletePart(
+                    transferID: transferID,
+                    transfer: transfer,
+                    peer: peer,
+                    status: LANWireProtocolConstants.fileAckStatusRejected,
+                    logMessage: "写入接收文件失败（\(transfer.finalFilename)）：\(error.localizedDescription)"
+                )
                 return
             }
-            transfer.hasher.update(data: data)
+            transfer.hasher.update(data: rawChunkData)
             transfer.receivedBytes = nextTotal
         }
 
@@ -1057,26 +2153,187 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             try? transfer.handle.close()
             let digest = transfer.hasher.finalize()
             let actualHex = digest.map { String(format: "%02x", $0) }.joined()
-            guard actualHex.caseInsensitiveCompare(transfer.offer.sha256Hex) == .orderedSame else {
-                try? FileManager.default.removeItem(at: transfer.tempURL)
-                sendEncryptedFrame(.fileAck(transferID: transferID, status: 2), to: peer)
-                emitLog("文件 SHA-256 校验失败，已丢弃：\(transfer.finalFilename)")
+            guard transfer.receivedBytes == transfer.offer.totalBytes,
+                  actualHex.caseInsensitiveCompare(transfer.offer.sha256Hex) == .orderedSame else {
+                // V-06 strict invariant: immediately delete `.btscreen-part-*` on checksum mismatch!
+                try? FileManager.default.removeItem(at: transfer.partURL)
+                sendEncryptedFrame(
+                    .fileAck(transferID: transferID, status: LANWireProtocolConstants.fileAckStatusChecksumMismatch),
+                    to: peer
+                )
+                emitLog("文件 SHA-256 校验失败，已立即删除 .part 临时文件：\(transfer.finalFilename)")
                 return
             }
 
-            let destDir = Self.defaultDownloadDirectory()
+            let destDir = resolvedDownloadDirectory()
             let finalURL = Self.uniqueDestinationURL(in: destDir, filename: transfer.finalFilename)
             do {
-                try FileManager.default.moveItem(at: transfer.tempURL, to: finalURL)
-                sendEncryptedFrame(.fileAck(transferID: transferID, status: 0), to: peer)
+                try FileManager.default.moveItem(at: transfer.partURL, to: finalURL)
+                sendEncryptedFrame(
+                    .fileAck(transferID: transferID, status: LANWireProtocolConstants.fileAckStatusOK),
+                    to: peer
+                )
                 onRemoteFileReceived?(peerID, finalURL)
             } catch {
-                try? FileManager.default.removeItem(at: transfer.tempURL)
-                sendEncryptedFrame(.fileAck(transferID: transferID, status: 1), to: peer)
+                try? FileManager.default.removeItem(at: transfer.partURL)
+                sendEncryptedFrame(
+                    .fileAck(transferID: transferID, status: LANWireProtocolConstants.fileAckStatusRejected),
+                    to: peer
+                )
                 emitLog("保存接收文件失败：\(error.localizedDescription)")
             }
         } else {
             peer.inboundFiles[transferID] = transfer
+        }
+    }
+
+    private func abortInboundTransferAndDeletePart(
+        transferID: UUID,
+        transfer: InboundFileTransfer,
+        peer: PeerConnection,
+        status: UInt8,
+        logMessage: String
+    ) {
+        try? transfer.handle.close()
+        try? FileManager.default.removeItem(at: transfer.partURL)
+        peer.inboundFiles.removeValue(forKey: transferID)
+        sendEncryptedFrame(.fileAck(transferID: transferID, status: status), to: peer)
+        emitLog(logMessage)
+    }
+
+    private func handleIncomingFileAck(
+        transferID: UUID,
+        status: UInt8,
+        confirmedOffset: UInt64?,
+        partialSHA256: Data?,
+        from peer: PeerConnection,
+        peerID: String
+    ) {
+        onOutboundFileAckReceived?(peerID, transferID, status, confirmedOffset)
+
+        if status == LANWireProtocolConstants.fileAckStatusResumeAccepted,
+           let confirmedOffset,
+           let partialSHA256 {
+            guard var outbound = outboundFiles[transferID], !outbound.isFinished else { return }
+            outbound.fallbackTimer?.cancel()
+            outbound.fallbackTimer = nil
+            outboundFiles[transferID] = outbound
+
+            do {
+                let (_, localPrefixDigest) = try Self.hashPrefix(of: outbound.fileURL, byteCount: confirmedOffset)
+                if confirmedOffset <= outbound.fileSize,
+                   LANCryptoPrimitives.constantTimeEqual(localPrefixDigest, partialSHA256) {
+                    emitLog("本地前缀 SHA-256 匹配，从偏移 \(confirmedOffset) 字节续传：\(outbound.filename)")
+                    streamOutboundFileLocked(
+                        transferID: transferID,
+                        fromOffset: confirmedOffset,
+                        sendResumeSyncOnFirstChunk: true,
+                        to: peer
+                    )
+                } else {
+                    emitLog("续传前缀摘要不匹配，回退从 0 字节重传：\(outbound.filename)")
+                    streamOutboundFileLocked(
+                        transferID: transferID,
+                        fromOffset: 0,
+                        sendResumeSyncOnFirstChunk: true,
+                        to: peer
+                    )
+                }
+            } catch {
+                emitLog("计算本地续传前缀摘要失败（\(outbound.filename)）：\(error.localizedDescription)")
+                outboundFiles.removeValue(forKey: transferID)
+            }
+            return
+        }
+
+        if let finished = outboundFiles.removeValue(forKey: transferID) {
+            finished.fallbackTimer?.cancel()
+        }
+        if status != LANWireProtocolConstants.fileAckStatusOK {
+            emitLog("远端文件接收返回异常状态（transfer=\(transferID.uuidString.prefix(8)), status=\(status)）")
+        }
+    }
+
+    private func streamOutboundFileLocked(
+        transferID: UUID,
+        fromOffset startOffset: UInt64,
+        sendResumeSyncOnFirstChunk: Bool,
+        to peer: PeerConnection
+    ) {
+        guard var outbound = outboundFiles[transferID], !outbound.isFinished else { return }
+        outbound.fallbackTimer?.cancel()
+        outbound.fallbackTimer = nil
+        outbound.hasStartedStreaming = true
+        outboundFiles[transferID] = outbound
+
+        do {
+            let handle = try FileHandle(forReadingFrom: outbound.fileURL)
+            defer { try? handle.close() }
+
+            if startOffset > 0 {
+                try handle.seek(toOffset: startOffset)
+            }
+
+            let targetLimit = outbound.maxBytesToSend.map { min(outbound.fileSize, startOffset + $0) } ?? outbound.fileSize
+            var currentOffset = startOffset
+            var seq: UInt32 = 0
+            var needsResumeSync = sendResumeSyncOnFirstChunk
+
+            if outbound.fileSize == 0 || startOffset >= outbound.fileSize {
+                var flags: UInt8 = 0
+                var body = Data()
+                if needsResumeSync {
+                    body = LANWireFrame.encodeResumeSyncPayload(byteOffset: currentOffset, chunkPayload: body)
+                    flags |= LANWireProtocolConstants.chunkFlagResumeSync
+                }
+                sendEncryptedFrame(
+                    .fileChunk(transferID: transferID, seq: 0, isFinal: true, data: body, flags: flags),
+                    to: peer
+                )
+                outbound.isFinished = true
+                outboundFiles[transferID] = outbound
+                return
+            }
+
+            while currentOffset < targetLimit {
+                let remaining = Int(min(UInt64(outbound.chunkSize), targetLimit - currentOffset))
+                guard remaining > 0, let rawChunk = try handle.read(upToCount: remaining), !rawChunk.isEmpty else {
+                    break
+                }
+
+                let chunkStartOffset = currentOffset
+                currentOffset += UInt64(rawChunk.count)
+                let isFinal = (outbound.maxBytesToSend == nil) && (currentOffset >= outbound.fileSize)
+
+                var flags: UInt8 = 0
+                var body = rawChunk
+
+                if outbound.useLZ4,
+                   let compressed = PayloadCompression.compressChunk(rawChunk, algorithm: .lz4) {
+                    body = compressed
+                    flags |= LANWireProtocolConstants.chunkFlagCompressedLZ4
+                }
+
+                if needsResumeSync {
+                    body = LANWireFrame.encodeResumeSyncPayload(byteOffset: chunkStartOffset, chunkPayload: body)
+                    flags |= LANWireProtocolConstants.chunkFlagResumeSync
+                    needsResumeSync = false
+                }
+
+                sendEncryptedFrame(
+                    .fileChunk(transferID: transferID, seq: seq, isFinal: isFinal, data: body, flags: flags),
+                    to: peer
+                )
+                seq &+= 1
+            }
+
+            if outbound.maxBytesToSend == nil {
+                outbound.isFinished = true
+                outboundFiles[transferID] = outbound
+            }
+        } catch {
+            emitLog("流式发送文件失败（\(outbound.filename)）：\(error.localizedDescription)")
+            outboundFiles.removeValue(forKey: transferID)
         }
     }
 
@@ -1114,6 +2371,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             sendEncryptedFrame(.heartbeatPing(timestampMS: timestampMS), to: peer)
         }
         pruneExpiredOutboundClipboardsLocked()
+        pruneExpiredOOBBootstrapTokensLocked(now: Date())
     }
 
     private func registerEstablishedPeerLocked(_ peer: PeerConnection) {
@@ -1126,12 +2384,18 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             connectedOrder.append(peerID)
         }
         publishPeersSnapshotLocked()
+        onPeerBearerChanged?(peerID, peer.bearerKind)
         emitLog("Windows 局域网助手已连接：\(peer.deviceName)")
     }
 
     private func unregisterPeerLocked(_ peer: PeerConnection) {
-        connectionsByObjID.removeValue(forKey: peer.connectionID)
-        peer.cleanupOpenTransfers()
+        connectionsByLinkID.removeValue(forKey: peer.linkID)
+        peer.closeOpenFileHandlesPreservingPartFiles()
+        if let failHook = peer.onRaceFailed {
+            peer.onRaceFailed = nil
+            peer.onRaceEstablished = nil
+            failHook(peer)
+        }
         if let peerID = peer.peerIDString, establishedByPeerID[peerID] === peer {
             establishedByPeerID.removeValue(forKey: peerID)
             connectedOrder.removeAll { $0 == peerID }
@@ -1141,8 +2405,8 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
 
     private func closePeer(_ peer: PeerConnection, reason: String) {
         let wasEstablished = peer.peerIDString.flatMap { establishedByPeerID[$0] === peer ? true : nil } ?? false
-        peer.connection.stateUpdateHandler = nil
-        peer.connection.cancel()
+        peer.tcpConnection?.stateUpdateHandler = nil
+        peer.tcpConnection?.cancel()
         unregisterPeerLocked(peer)
         if wasEstablished {
             emitLog("Windows 局域网连接已断开（\(peer.deviceName)）：\(reason)")
@@ -1162,7 +2426,9 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
                 transportKind: .lan,
                 targetOS: peer.targetOS,
                 remoteDisplays: peer.remoteDisplays,
-                displayName: peer.deviceName
+                displayName: peer.deviceName,
+                hasResolvedOS: true,
+                detectedFormFactor: peer.targetOS == .windows ? .windowsLaptop16 : nil
             )
         }
 
@@ -1200,13 +2466,32 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
     }
 
     private func resolveSinglePeerLocked(deviceID: String?) -> PeerConnection? {
-        if let deviceID, let exact = establishedByPeerID[deviceID] {
-            return exact
+        if let deviceID {
+            if let exactTCP = establishedByPeerID[deviceID] {
+                return exactTCP
+            }
+            let upper = deviceID.uppercased()
+            if let matchedTCP = establishedByPeerID.values.first(where: { $0.peerIDString?.uppercased() == upper }) {
+                return matchedTCP
+            }
+            if let blePeer = bleBulkPeersByID[upper] {
+                return blePeer
+            }
+            return nil
         }
-        if let primaryID = targetSelection.resolvedPrimaryID(among: connectedOrder) {
-            return establishedByPeerID[primaryID]
+
+        if let primaryID = targetSelection.resolvedPrimaryID(among: connectedOrder),
+           let primaryTCP = establishedByPeerID[primaryID] {
+            return primaryTCP
         }
-        return nil
+        if let firstTCP = establishedByPeerID.values.first {
+            return firstTCP
+        }
+        if let primaryID = targetSelection.primaryDeviceID?.uppercased(),
+           let primaryBLE = bleBulkPeersByID[primaryID] {
+            return primaryBLE
+        }
+        return bleBulkPeersByID.values.first
     }
 
     private func sendLocalDeviceInfo(to peer: PeerConnection) {
@@ -1215,32 +2500,75 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             name: withLock { _deviceName },
             os: "macos",
             protocolVersion: LANWireProtocolConstants.protocolVersion,
-            displays: localDisplays
+            displays: localDisplays,
+            protocolMinor: LANWireProtocolConstants.protocolMinorVersion,
+            capabilities: LANWireProtocolConstants.defaultV11Capabilities
         )
         sendEncryptedFrame(.deviceInfo(info), to: peer)
     }
 
     private func sendEncryptedFrame(_ frame: LANWireFrame, to peer: PeerConnection) {
-        guard let session = peer.session else { return }
-        do {
-            let framed = try session.sealFramed(frame)
-            sendRawBytes(framed, on: peer)
-        } catch {
-            closePeer(peer, reason: "加密发送失败：\(error.localizedDescription)")
+        switch peer.link {
+        case .tcp:
+            guard let session = peer.session else { return }
+            do {
+                let framed = try session.sealFramed(frame)
+                sendRawBytes(framed, on: peer)
+            } catch {
+                closePeer(peer, reason: "加密发送失败：\(error.localizedDescription)")
+            }
+
+        case .bleBulk(let sendRecord, _):
+            let channelID = Self.bleBulkChannelID(for: frame)
+            do {
+                let session = try bleSessionLocked(for: peer, channelID: channelID)
+                let plaintext = try frame.encode()
+                let sealedRecord = try session.encrypt(plaintext)
+                if !sendRecord(sealedRecord, channelID) {
+                    emitLog("Tier 1 蓝牙离线发送被流控或通道未就绪拒绝（channel=\(channelID)）")
+                }
+            } catch {
+                emitLog("Tier 1 蓝牙离线加密发送失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func bleSessionLocked(for peer: PeerConnection, channelID: UInt8) throws -> LANCryptoSession {
+        if let existing = peer.bleChannelSessions[channelID] {
+            return existing
+        }
+        guard let ltk = peer.bleBulkLTK, let role = peer.bleBulkRole else {
+            throw LANCryptoError.handshakeNotReady
+        }
+        let created = try Self.deriveBLEBulkChannelSession(ltk: ltk, role: role, channelID: channelID)
+        peer.bleChannelSessions[channelID] = created
+        return created
+    }
+
+    private static func bleBulkChannelID(for frame: LANWireFrame) -> UInt8 {
+        switch frame {
+        case .clipboardTicket, .clipboardPullRequest, .clipboardChunk, .clipboardAck:
+            return BLEBulkChannelID.clipboard
+        case .fileOffer, .fileChunk, .fileAck:
+            return BLEBulkChannelID.file
+        default:
+            return BLEBulkChannelID.control
         }
     }
 
     private func sendPlaintextFrameAndClose(_ frame: LANWireFrame, on peer: PeerConnection, reason: String) throws {
+        guard let conn = peer.tcpConnection else { return }
         let raw = try frame.encode()
         let framed = try LANRecordFramer.frameRecord(raw)
-        peer.connection.send(content: framed, completion: .contentProcessed { [weak self, weak peer] _ in
+        conn.send(content: framed, completion: .contentProcessed { [weak self, weak peer] _ in
             guard let self, let peer else { return }
             self.closePeer(peer, reason: reason)
         })
     }
 
     private func sendRawBytes(_ data: Data, on peer: PeerConnection) {
-        peer.connection.send(content: data, completion: .contentProcessed { [weak self, weak peer] error in
+        guard let conn = peer.tcpConnection else { return }
+        conn.send(content: data, completion: .contentProcessed { [weak self, weak peer] error in
             guard let self, let peer, let error else { return }
             self.closePeer(peer, reason: "网络发送失败：\(error.localizedDescription)")
         })
@@ -1263,6 +2591,10 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             let sorted = outboundClipboards.values.sorted { $0.createdAt > $1.createdAt }
             outboundClipboards = Dictionary(uniqueKeysWithValues: sorted.prefix(8).map { ($0.ticketID, $0) })
         }
+    }
+
+    private func pruneExpiredOOBBootstrapTokensLocked(now: Date) {
+        activeOOBBootstrapTokens.removeAll { $0.expiresAt <= now }
     }
 
     // MARK: - Persistence & Static Utilities
@@ -1315,11 +2647,51 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
-            guard let chunk = try handle.read(upToCount: streamChunkSize), !chunk.isEmpty else { break }
+            guard let chunk = try handle.read(upToCount: tcpStreamChunkSize), !chunk.isEmpty else { break }
             hasher.update(data: chunk)
         }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hashPrefix(of url: URL, byteCount: UInt64) throws -> (hasher: SHA256, digest: Data) {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var remaining = byteCount
+        while remaining > 0 {
+            let toRead = Int(min(UInt64(tcpStreamChunkSize), remaining))
+            guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                break
+            }
+            hasher.update(data: chunk)
+            remaining -= UInt64(chunk.count)
+        }
+        let copyForDigest = hasher
+        let digestData = Data(copyForDigest.finalize())
+        return (hasher: hasher, digest: digestData)
+    }
+
+    private static func transcodeImageToPNG(_ imageData: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest), out.length > 0 else {
+            return nil
+        }
+        return out as Data
+    }
+
+    private static func inferredMimeType(forFilename filename: String) -> String? {
+        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        guard !ext.isEmpty, let ut = UTType(filenameExtension: ext) else { return nil }
+        return ut.preferredMIMEType
     }
 
     private static func sanitizedFilename(_ raw: String) -> String {
@@ -1327,6 +2699,13 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return "" }
         return cleaned
+    }
+
+    private func resolvedDownloadDirectory() -> URL {
+        if let override = withLock({ _downloadDirectoryOverride }) {
+            return override
+        }
+        return Self.defaultDownloadDirectory()
     }
 
     private static func defaultDownloadDirectory() -> URL {
