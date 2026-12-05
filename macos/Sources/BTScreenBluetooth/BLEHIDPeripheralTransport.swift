@@ -273,6 +273,93 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     /// Fires whenever BLE advertising starts or stops (e.g. continuing background advertising for a 2nd iPhone).
     public var onAdvertisingStateChanged: ((Bool) -> Void)?
 
+    /// Fires whenever a complete encrypted Wire record is reassembled from BLE Bulk GATT (`BULK_UPLINK`)
+    /// or received over an open encrypted BLE L2CAP CoC stream.
+    public var onBulkRecordReceived: ((_ centralID: String, _ channelID: UInt8, _ sealedRecord: Data) -> Void)? {
+        get { withLock { _onBulkRecordReceived } }
+        set { withLock { _onBulkRecordReceived = newValue } }
+    }
+
+    /// Stable 16-byte host device UUID advertised in `CAPABILITY_PSM` (`B75C0002-...`).
+    public let hostDeviceID: UUID
+
+    /// True if at least one connected peer is ready for BLE Bulk transfer (GATT downlink or L2CAP CoC).
+    public var hasBulkCapablePeer: Bool {
+        if bulkEngine.hasSubscribedDownlinkPeer {
+            return true
+        }
+        return withLock { _l2capSessions.values.contains { $0.isOpen } }
+    }
+
+    /// True if `centralID` currently has an active BLE Bulk channel (GATT downlink or L2CAP CoC).
+    public func isBulkReady(for centralID: String) -> Bool {
+        if bulkEngine.isDownlinkSubscribed(for: centralID) {
+            return true
+        }
+        let key = centralID.uppercased()
+        return withLock { _l2capSessions[key]?.isOpen == true }
+    }
+
+    /// Published encrypted BLE L2CAP CoC PSM (`0` when unavailable or not yet published).
+    public var publishedBulkL2CAPPSM: UInt16 {
+        withLock { _publishedBulkL2CAPPSM }
+    }
+
+    /// Rolling 256-entry snapshot of P0 HID dispatch intervals in milliseconds (V-04 telemetry).
+    public var hidDispatchIntervalsSnapshotMs: [Double] {
+        qosScheduler.hidDispatchIntervalsSnapshotMs
+    }
+
+    /// Service UUIDs placed in `CBAdvertisementDataServiceUUIDsKey`.
+    /// Strictly `0x1812` ONLY — `B75C0001` is NEVER advertised so Windows `HidBthLE.sys` PnP is unaffected.
+    public static var advertisedServiceUUIDs: [CBUUID] {
+        [UUIDs.hidServiceAdvertised]
+    }
+
+    /// Encodes the live 21-byte `CAPABILITY_PSM` read value (`[1B ver=1][2B BE maxPayload=509][2B BE l2capPSM][16B hostDeviceID]`).
+    public func currentBulkCapabilityPayload() -> Data {
+        BLEBulkCapabilityPayload(
+            version: BLEBulkCapabilityPayload.currentVersion,
+            maxPayload: UInt16(BLEBulkSessionEngine.defaultMaxATTValueLength),
+            l2capPSM: publishedBulkL2CAPPSM,
+            hostDeviceID: hostDeviceID
+        ).encode()
+    }
+
+    /// Sends a sealed Wire Protocol record over BLE Bulk (preferring an open encrypted L2CAP CoC channel,
+    /// otherwise fragmenting over Custom Bulk GATT `BULK_DOWNLINK` under P0 HID preemption & credit control).
+    @discardableResult
+    public func sendBulkRecord(_ sealedRecord: Data, channelID: UInt8, to centralID: String?) -> Bool {
+        guard !sealedRecord.isEmpty, sealedRecord.count <= BLEBulkSessionEngine.maxRecordBytes else {
+            return false
+        }
+
+        let resolvedTargetID: String?
+        if let centralID {
+            resolvedTargetID = centralID
+        } else {
+            resolvedTargetID = resolveDefaultBulkTargetID()
+        }
+        guard let targetID = resolvedTargetID else { return false }
+
+        // Prefer encrypted L2CAP CoC stream when peer has opened one.
+        let l2capSession: BLEL2CAPStreamSession? = withLock {
+            _l2capSessions[targetID.uppercased()]
+        }
+        if let l2capSession, l2capSession.isOpen {
+            return l2capSession.send(sealedRecord: sealedRecord, channelID: channelID)
+        }
+
+        // Fall back to Custom Bulk GATT (`B75C0003`) with sliding-window credit flow control.
+        guard bulkEngine.enqueueOutboundRecord(sealedRecord, channelID: channelID, for: targetID) != nil else {
+            return false
+        }
+        queue.async { [weak self] in
+            self?.drainPending()
+        }
+        return true
+    }
+
     public var subscribedChannels: SubscribedChannels {
         withLock { _channels }
     }
@@ -303,6 +390,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     private static let descriptorSchemaDefaultsKey = "com.btscreen.hidDescriptor.v5.centrals"
     private static let peerIdentityDefaultsKey = "com.btscreen.blePeerIdentity.v1"
+    private static let localDeviceIDDefaultsKey = "com.btscreen.lan.localDeviceID.v1"
     private static let earlyKeyboardLEDWindowSeconds: TimeInterval = 3.0
     private static let maxConcurrentCentrals = 4
     private let queue = DispatchQueue(label: "com.btscreen.ble.hid", qos: .userInteractive)
@@ -316,6 +404,13 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var _isBLEAdvertising = false
     private var _isPoweredOn = true
     private var _isDescriptorFresh = false
+    private var _publishedBulkL2CAPPSM: UInt16 = 0
+    private var _onBulkRecordReceived: ((String, UInt8, Data) -> Void)?
+    private var _l2capSessions: [String: BLEL2CAPStreamSession] = [:]
+    private var _primaryTargetID: String?
+
+    private let bulkEngine = BLEBulkSessionEngine()
+    private let qosScheduler = BLEHIDBulkQoSScheduler()
 
     private var manager: CBPeripheralManager?
     private var centralInspector: CBCentralManager?
@@ -329,10 +424,13 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var multiCentralAdvRestartArmed = false
     private var servicesInstalled = false
     private var installingServices = false
+    private var bulkL2CAPPublished = false
+    private var bulkL2CAPPublishing = false
 
     private var batteryService: CBMutableService?
     private var deviceInfoService: CBMutableService?
     private var hidService: CBMutableService?
+    private var bulkService: CBMutableService?
     private var serviceChangedDummy: CBMutableService?
     private var serviceChangedArmed = false
 
@@ -341,6 +439,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var bootKeyboardInputChar: CBMutableCharacteristic?
     private var bootKeyboardOutputChar: CBMutableCharacteristic?
     private var reportChars: [ReportKey: CBMutableCharacteristic] = [:]
+    private var bulkCapabilityPSMChar: CBMutableCharacteristic?
+    private var bulkDownlinkChar: CBMutableCharacteristic?
+    private var bulkUplinkChar: CBMutableCharacteristic?
+    private var bulkFlowControlChar: CBMutableCharacteristic?
 
     private var centrals: [UUID: CBCentral] = [:]
     private var connectedOrder: [UUID] = []
@@ -362,6 +464,8 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var pendingNotifications: [PendingNotification] = []
     private static let maxPendingNotifications = 256
     private var delayedKeyboardDrainScheduled = false
+    private var delayedBulkDrainScheduled = false
+    private var bulkPauseResumeScheduled = false
 
     /// Per-central HID protocol mode (`0x01` = Report Protocol default, `0x00` = Boot Protocol).
     private var protocolModeByCentral: [UUID: UInt8] = [:]
@@ -376,9 +480,20 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     // MARK: - Init
 
-    public init(deviceName: String = "btScreen") {
+    public init(deviceName: String = "btScreen", hostDeviceID: UUID? = nil) {
         self._localName = Self.sanitizedLocalName(deviceName)
+        self.hostDeviceID = hostDeviceID ?? Self.loadOrCreateHostDeviceID()
         super.init()
+    }
+
+    private static func loadOrCreateHostDeviceID(in defaults: UserDefaults = .standard) -> UUID {
+        if let raw = defaults.string(forKey: localDeviceIDDefaultsKey),
+           let existing = UUID(uuidString: raw) {
+            return existing
+        }
+        let created = UUID()
+        defaults.set(created.uuidString, forKey: localDeviceIDDefaultsKey)
+        return created
     }
 
     public func updateDeviceName(_ name: String) {
@@ -447,6 +562,9 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             let oldPtr = Set(self.targetSelection.pointerTargetIDs(among: orderedIDs))
 
             self.targetSelection = selection
+            self.withLock {
+                self._primaryTargetID = selection.primaryDeviceID
+            }
 
             let newKB = Set(selection.keyboardTargetIDs(among: orderedIDs))
             let newPtr = Set(selection.pointerTargetIDs(among: orderedIDs))
@@ -540,6 +658,15 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             self.protocolModeByCentral.removeAll()
             self.reportMapReadCentralsThisSession.removeAll()
             self.pendingNotifications.removeAll()
+            self.bulkEngine.removeAllCentrals()
+            let sessionsToClose: [BLEL2CAPStreamSession] = self.withLock {
+                let sessions = Array(self._l2capSessions.values)
+                self._l2capSessions.removeAll()
+                return sessions
+            }
+            for session in sessionsToClose {
+                session.close()
+            }
             self.serviceChangedArmed = false
             self.pendingInspectionUUIDs.removeAll()
             self.inspectionEvidence.removeAll()
@@ -559,8 +686,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     public func sendKeyboardReport(_ report: KeyboardReport) {
         let payload = Data(report.payloadBytes)
+        qosScheduler.recordHIDActivity()
         queue.async { [weak self] in
             guard let self else { return }
+            self.qosScheduler.recordHIDActivity()
             self.cachedInputs[HIDReportID.keyboard.rawValue] = payload
             let reportChar = self.reportChars[ReportKey(id: HIDReportID.keyboard.rawValue, type: 1)]
             self.notifyPerCentralProtocolMode(
@@ -579,9 +708,11 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         let bootPayload = Data(report.bootPayloadBytes)
         let readStablePayload = Data(PointerReport(buttons: report.buttons).payloadBytes)
         let readStableBootPayload = Data(PointerReport(buttons: report.buttons).bootPayloadBytes)
+        qosScheduler.recordHIDActivity()
 
         queue.async { [weak self] in
             guard let self else { return }
+            self.qosScheduler.recordHIDActivity()
             // Keep relative axes zeroed for ATT Read requests so re-reads never replay phantom motion.
             self.cachedInputs[HIDReportID.pointer.rawValue] = readStablePayload
             self.cachedBootMouse = readStableBootPayload
@@ -599,8 +730,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     public func sendConsumerReport(_ report: ConsumerReport) {
         let payload = Data(report.payloadBytes)
+        qosScheduler.recordHIDActivity()
         queue.async { [weak self] in
             guard let self else { return }
+            self.qosScheduler.recordHIDActivity()
             self.cachedInputs[HIDReportID.consumer.rawValue] = payload
             guard let char = self.reportChars[ReportKey(id: HIDReportID.consumer.rawValue, type: 1)] else { return }
             self.notify(payload, on: char, isPointer: false, reportID: .consumer, isBootReport: false)
@@ -761,6 +894,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         guard let manager else { return false }
         let hasPendingForPeer = pendingNotifications.contains { $0.targetCentral.identifier == central.identifier }
         if !hasPendingForPeer, manager.updateValue(data, for: char, onSubscribedCentrals: [central]) {
+            qosScheduler.recordHIDDispatch()
             return true
         }
         enqueuePending(
@@ -819,9 +953,31 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
 
     private func drainPending() {
         guard let manager else { return }
+        var blockedBulkCentrals = Set<UUID>()
+
+        let summary = qosScheduler.runDrainSlice(
+            drainP0HID: {
+                let sent = drainP0HIDNotifications(using: manager)
+                return (sentCount: sent, stillHasPending: !pendingNotifications.isEmpty)
+            },
+            drainFlowControl: {
+                drainBulkFlowControlPDUs(using: manager)
+            },
+            sendNextP1Bulk: { now in
+                sendOneP1BulkFragment(using: manager, now: now, blockedCentrals: &blockedBulkCentrals)
+            }
+        )
+
+        if summary.bulkThrottledByHID && bulkEngine.hasAnyReadyOutbound() {
+            scheduleDelayedBulkDrain(afterMs: 15)
+        }
+    }
+
+    private func drainP0HIDNotifications(using manager: CBPeripheralManager) -> Int {
         var blockedCentrals = Set<UUID>()
         var sentKeyboardStateCentrals = Set<UUID>()
         var deferredKeyboardStateExists = false
+        var sentCount = 0
         var idx = 0
         while idx < pendingNotifications.count {
             let item = pendingNotifications[idx]
@@ -845,6 +1001,8 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             }
             if manager.updateValue(item.data, for: item.characteristic, onSubscribedCentrals: [item.targetCentral]) {
                 pendingNotifications.remove(at: idx)
+                sentCount += 1
+                qosScheduler.recordHIDDispatch()
                 if isKeyboardOrConsumer {
                     sentKeyboardStateCentrals.insert(peerID)
                 }
@@ -863,6 +1021,109 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
                 self.drainPending()
             }
         }
+        return sentCount
+    }
+
+    private func drainBulkFlowControlPDUs(using manager: CBPeripheralManager) -> Int {
+        guard let flowChar = bulkFlowControlChar else { return 0 }
+        let flowSubs = Set(subscribedCentrals(for: flowChar).map(\.identifier))
+        var sent = 0
+        for centralID in bulkEngine.centralIDsWithPendingFlowControl() {
+            guard let uuid = UUID(uuidString: centralID),
+                  let central = centrals[uuid],
+                  flowSubs.contains(uuid)
+            else { continue }
+
+            while let packet = bulkEngine.peekNextFlowControlPacket(for: centralID) {
+                if manager.updateValue(packet.wireData, for: flowChar, onSubscribedCentrals: [central]) {
+                    bulkEngine.markFlowControlPacketSent(for: centralID)
+                    sent += 1
+                } else {
+                    break
+                }
+            }
+        }
+        return sent
+    }
+
+    private func sendOneP1BulkFragment(
+        using manager: CBPeripheralManager,
+        now: TimeInterval,
+        blockedCentrals: inout Set<UUID>
+    ) -> BLEHIDBulkQoSScheduler.BulkSendStep {
+        guard let downlinkChar = bulkDownlinkChar else { return .noneReady }
+        let readyIDs = bulkEngine.centralIDsWithReadyOutbound(now: now)
+        guard !readyIDs.isEmpty else { return .noneReady }
+
+        let downlinkSubs = Set(subscribedCentrals(for: downlinkChar).map(\.identifier))
+        var sawBlocked = false
+
+        for centralID in readyIDs {
+            guard let uuid = UUID(uuidString: centralID) else { continue }
+            if blockedCentrals.contains(uuid) {
+                sawBlocked = true
+                continue
+            }
+            guard let central = centrals[uuid], downlinkSubs.contains(uuid) else {
+                bulkEngine.setDownlinkSubscribed(false, for: centralID)
+                continue
+            }
+            bulkEngine.updateMaxPayload(for: centralID, maxUpdateValueLength: central.maximumUpdateValueLength)
+            guard let fragment = bulkEngine.peekNextOutboundFragment(for: centralID, now: now) else {
+                continue
+            }
+            if manager.updateValue(fragment.wireData, for: downlinkChar, onSubscribedCentrals: [central]) {
+                bulkEngine.markOutboundFragmentSent(fragment)
+                return .sent
+            } else {
+                blockedCentrals.insert(uuid)
+                sawBlocked = true
+            }
+        }
+        return sawBlocked ? .txBackpressure : .noneReady
+    }
+
+    private func scheduleDelayedBulkDrain(afterMs delayMs: Int) {
+        guard !delayedBulkDrainScheduled else { return }
+        delayedBulkDrainScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(max(1, delayMs))) { [weak self] in
+            guard let self else { return }
+            self.delayedBulkDrainScheduled = false
+            self.drainPending()
+        }
+    }
+
+    private func scheduleBulkPauseResume(afterMs delayMs: Int) {
+        guard delayMs > 0, !bulkPauseResumeScheduled else { return }
+        bulkPauseResumeScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs + 1)) { [weak self] in
+            guard let self else { return }
+            self.bulkPauseResumeScheduled = false
+            self.drainPending()
+        }
+    }
+
+    private func resolveDefaultBulkTargetID() -> String? {
+        var readyIDs: [String] = []
+        let openL2CAPIDs: [String] = withLock {
+            _l2capSessions.values.filter(\.isOpen).map(\.peerID)
+        }
+        for id in openL2CAPIDs {
+            if !readyIDs.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+                readyIDs.append(id)
+            }
+        }
+        for id in bulkEngine.subscribedDownlinkCentralIDs {
+            if !readyIDs.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+                readyIDs.append(id)
+            }
+        }
+        guard !readyIDs.isEmpty else { return nil }
+        if let preferred = withLock({ _primaryTargetID }),
+           let matched = readyIDs.first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }) {
+            return matched
+        }
+        return readyIDs.first
     }
 
     private func subscribedCentrals(for char: CBMutableCharacteristic) -> [CBCentral] {
@@ -921,6 +1182,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         var peersChanged = false
         withLock {
             _isDescriptorFresh = allTargetsFresh
+            _primaryTargetID = primaryID
             if _channels != nextChannels {
                 _channels = nextChannels
                 channelsChanged = true
@@ -1047,7 +1309,7 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         let name = advertisedLocalName
         manager.startAdvertising([
             CBAdvertisementDataLocalNameKey: name,
-            CBAdvertisementDataServiceUUIDsKey: [UUIDs.hidServiceAdvertised]
+            CBAdvertisementDataServiceUUIDsKey: Self.advertisedServiceUUIDs
         ])
     }
 
@@ -1208,6 +1470,50 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             bootKbdOutput
         ] + reports
         return service
+    }
+
+    /// Builds the Custom Bulk Transfer Primary Service (`B75C0001-...`) added AFTER `0x1812` HID.
+    internal func buildBulkTransferService() -> CBMutableService {
+        let service = CBMutableService(type: BLEBulkServiceUUIDs.service, primary: true)
+
+        let capabilityPSM = CBMutableCharacteristic(
+            type: BLEBulkServiceUUIDs.capabilityPSM,
+            properties: .read,
+            value: nil,
+            permissions: .readEncryptionRequired
+        )
+        let downlink = CBMutableCharacteristic(
+            type: BLEBulkServiceUUIDs.bulkDownlink,
+            properties: .notifyEncryptionRequired,
+            value: nil,
+            permissions: []
+        )
+        let uplink = CBMutableCharacteristic(
+            type: BLEBulkServiceUUIDs.bulkUplink,
+            properties: .writeWithoutResponse,
+            value: nil,
+            permissions: .writeEncryptionRequired
+        )
+        let flowControl = CBMutableCharacteristic(
+            type: BLEBulkServiceUUIDs.flowControl,
+            properties: [.notifyEncryptionRequired, .writeWithoutResponse],
+            value: nil,
+            permissions: [.readEncryptionRequired, .writeEncryptionRequired]
+        )
+
+        bulkCapabilityPSMChar = capabilityPSM
+        bulkDownlinkChar = downlink
+        bulkUplinkChar = uplink
+        bulkFlowControlChar = flowControl
+
+        service.characteristics = [capabilityPSM, downlink, uplink, flowControl]
+        return service
+    }
+
+    private func publishBulkL2CAPChannelIfNeeded(on peripheral: CBPeripheralManager) {
+        guard peripheral.state == .poweredOn, !bulkL2CAPPublished, !bulkL2CAPPublishing else { return }
+        bulkL2CAPPublishing = true
+        peripheral.publishL2CAPChannel(withEncryption: true)
     }
 
     private func reportKey(for characteristic: CBCharacteristic) -> ReportKey? {
@@ -1525,16 +1831,20 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         switch peripheral.state {
         case .poweredOn:
             emitLog("CoreBluetooth 已就绪，开始注册蓝牙键鼠服务。")
+            publishBulkL2CAPChannelIfNeeded(on: peripheral)
             if wantsAdvertising { prepareAndAdvertise() }
         case .poweredOff:
+            resetBulkL2CAPState()
             setBLEAdvertisingFlag(false)
             transition(.error(message: "电脑蓝牙已关闭，请在屏幕右上角控制中心打开蓝牙。"))
             emitLog("电脑蓝牙已关闭。")
         case .unauthorized:
+            resetBulkL2CAPState()
             setBLEAdvertisingFlag(false)
             transition(.error(message: "尚未获得蓝牙权限，请在「系统设置 › 隐私与安全性 › 蓝牙」中开启 btScreen。"))
             emitLog("蓝牙权限未授权。")
         case .unsupported:
+            resetBulkL2CAPState()
             setBLEAdvertisingFlag(false)
             transition(.error(message: "当前电脑硬件不支持低功耗蓝牙外设模式。"))
         default:
@@ -1544,6 +1854,13 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         if let error {
+            if service.uuid == BLEBulkServiceUUIDs.service {
+                servicesInstalled = true
+                installingServices = false
+                emitLog("注册 BLE Bulk 数据通道服务失败（保留纯 HID 模式）：\(error.localizedDescription)")
+                startAdvertisingIfReady()
+                return
+            }
             installingServices = false
             emitLog("注册 GATT 服务 \(service.uuid) 失败：\(error.localizedDescription)")
             transition(.error(message: "注册 BLE HID 服务失败：\(error.localizedDescription)"))
@@ -1559,12 +1876,95 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
             hidService = hid
             peripheral.add(hid)
         case UUIDs.hidService:
+            emitLog("BLE HID 服务（虚拟鼠标优先 + Boot Mouse 0x2A33 + 键盘 + 媒体键）注册成功。")
+            if !servicesInstalled {
+                let bulk = buildBulkTransferService()
+                bulkService = bulk
+                peripheral.add(bulk)
+            }
+        case BLEBulkServiceUUIDs.service:
             servicesInstalled = true
             installingServices = false
-            emitLog("BLE HID 服务（虚拟鼠标优先 + Boot Mouse 0x2A33 + 键盘 + 媒体键）注册成功。")
+            emitLog("BLE Bulk 高速数据通道服务（B75C0001）注册成功。")
             startAdvertisingIfReady()
         default:
             break
+        }
+    }
+
+    public func peripheralManager(
+        _ peripheral: CBPeripheralManager,
+        didPublishL2CAPChannel PSM: CBL2CAPPSM,
+        error: Error?
+    ) {
+        bulkL2CAPPublishing = false
+        if let error {
+            bulkL2CAPPublished = false
+            withLock { _publishedBulkL2CAPPSM = 0 }
+            emitLog("发布 BLE L2CAP CoC 通道失败（将仅使用 Custom Bulk GATT）：\(error.localizedDescription)")
+            return
+        }
+        bulkL2CAPPublished = true
+        withLock { _publishedBulkL2CAPPSM = PSM }
+        emitLog("已发布加密 BLE L2CAP CoC 通道（PSM: 0x\(String(format: "%04X", PSM))）")
+    }
+
+    public func peripheralManager(
+        _ peripheral: CBPeripheralManager,
+        didUnpublishL2CAPChannel PSM: CBL2CAPPSM,
+        error: Error?
+    ) {
+        bulkL2CAPPublished = false
+        bulkL2CAPPublishing = false
+        withLock { _publishedBulkL2CAPPSM = 0 }
+    }
+
+    public func peripheralManager(
+        _ peripheral: CBPeripheralManager,
+        didOpen channel: CBL2CAPChannel?,
+        error: Error?
+    ) {
+        if let error {
+            emitLog("BLE L2CAP CoC 通道打开失败：\(error.localizedDescription)")
+            return
+        }
+        guard let channel else { return }
+        let peerID = channel.peer.identifier.uuidString
+        let key = peerID.uppercased()
+        let session = BLEL2CAPStreamSession(channel: channel, peerID: peerID)
+        session.onRecordReceived = { [weak self] incomingPeerID, channelID, sealedRecord in
+            self?.onBulkRecordReceived?(incomingPeerID, channelID, sealedRecord)
+        }
+        session.onClosed = { [weak self] closedPeerID, _ in
+            guard let self else { return }
+            self.withLock {
+                if self._l2capSessions[closedPeerID.uppercased()] === session {
+                    self._l2capSessions.removeValue(forKey: closedPeerID.uppercased())
+                }
+            }
+        }
+        let previous: BLEL2CAPStreamSession? = withLock {
+            let old = _l2capSessions[key]
+            _l2capSessions[key] = session
+            return old
+        }
+        previous?.close()
+        session.open()
+        let shortID = String(peerID.replacingOccurrences(of: "-", with: "").suffix(4)).uppercased()
+        emitLog("设备 (\(shortID)) 已建立加密 BLE L2CAP CoC 数据流（PSM: 0x\(String(format: "%04X", channel.psm))）")
+    }
+
+    private func resetBulkL2CAPState() {
+        bulkL2CAPPublished = false
+        bulkL2CAPPublishing = false
+        let sessionsToClose: [BLEL2CAPStreamSession] = withLock {
+            _publishedBulkL2CAPPSM = 0
+            let sessions = Array(_l2capSessions.values)
+            _l2capSessions.removeAll()
+            return sessions
+        }
+        for session in sessionsToClose {
+            session.close()
         }
     }
 
@@ -1589,6 +1989,25 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         central: CBCentral,
         didSubscribeTo characteristic: CBCharacteristic
     ) {
+        if characteristic.uuid == BLEBulkServiceUUIDs.bulkDownlink
+            || characteristic.uuid == BLEBulkServiceUUIDs.flowControl {
+            centrals[central.identifier] = central
+            subscriptions[central.identifier, default: []].insert(characteristic.uuid)
+            let centralID = central.identifier.uuidString
+            let maxLen = central.maximumUpdateValueLength
+            if characteristic.uuid == BLEBulkServiceUUIDs.bulkDownlink {
+                bulkEngine.setDownlinkSubscribed(true, for: centralID, maxUpdateValueLength: maxLen)
+                let shortID = String(centralID.replacingOccurrences(of: "-", with: "").suffix(4)).uppercased()
+                let effectiveMax = BLEBulkSessionEngine.effectiveMaxPayloadLength(maxLen)
+                emitLog("设备 (\(shortID)) 已订阅 BLE Bulk 下行通道（有效单包 \(effectiveMax) B）")
+            } else {
+                bulkEngine.setFlowControlSubscribed(true, for: centralID)
+                bulkEngine.updateMaxPayload(for: centralID, maxUpdateValueLength: maxLen)
+            }
+            drainPending()
+            return
+        }
+
         let isNewCentral = centrals[central.identifier] == nil
         centrals[central.identifier] = central
         if !connectedOrder.contains(central.identifier) {
@@ -1650,6 +2069,27 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         central: CBCentral,
         didUnsubscribeFrom characteristic: CBCharacteristic
     ) {
+        if characteristic.uuid == BLEBulkServiceUUIDs.bulkDownlink
+            || characteristic.uuid == BLEBulkServiceUUIDs.flowControl {
+            subscriptions[central.identifier]?.remove(characteristic.uuid)
+            let centralID = central.identifier.uuidString
+            if characteristic.uuid == BLEBulkServiceUUIDs.bulkDownlink {
+                bulkEngine.setDownlinkSubscribed(false, for: centralID)
+            } else {
+                bulkEngine.setFlowControlSubscribed(false, for: centralID)
+            }
+            let peerHasRemainingHID = (reportSubscribers[central.identifier]?.isEmpty == false)
+                || bootMouseSubscribers.contains(central.identifier)
+                || bootKeyboardSubscribers.contains(central.identifier)
+            if subscriptions[central.identifier]?.isEmpty == true {
+                subscriptions.removeValue(forKey: central.identifier)
+                if !peerHasRemainingHID {
+                    centrals.removeValue(forKey: central.identifier)
+                }
+            }
+            return
+        }
+
         subscriptions[central.identifier]?.remove(characteristic.uuid)
         if let key = reportKey(for: characteristic), key.type == 1 {
             reportSubscribers[central.identifier]?.remove(key.id)
@@ -1703,6 +2143,22 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        if request.characteristic.uuid == BLEBulkServiceUUIDs.capabilityPSM {
+            centrals[request.central.identifier] = request.central
+            bulkEngine.updateMaxPayload(
+                for: request.central.identifier.uuidString,
+                maxUpdateValueLength: request.central.maximumUpdateValueLength
+            )
+            let value = currentBulkCapabilityPayload()
+            guard request.offset <= value.count else {
+                peripheral.respond(to: request, withResult: .invalidOffset)
+                return
+            }
+            request.value = value.subdata(in: request.offset..<value.count)
+            peripheral.respond(to: request, withResult: .success)
+            return
+        }
+
         if request.characteristic.uuid == UUIDs.reportMap {
             reportMapReadCentralsThisSession.insert(request.central.identifier)
         } else {
@@ -1768,6 +2224,28 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
                         recordPossibleEarlyKeyboardLEDWrite(for: request.central.identifier)
                     }
                 }
+            case BLEBulkServiceUUIDs.bulkUplink:
+                let centralID = request.central.identifier.uuidString
+                centrals[request.central.identifier] = request.central
+                bulkEngine.updateMaxPayload(
+                    for: centralID,
+                    maxUpdateValueLength: request.central.maximumUpdateValueLength
+                )
+                let result = bulkEngine.ingestUplinkFragment(value, from: centralID)
+                if !result.flowControlPDUs.isEmpty {
+                    drainPending()
+                }
+                if let completed = result.completedRecord {
+                    onBulkRecordReceived?(completed.centralID, completed.channelID, completed.data)
+                }
+            case BLEBulkServiceUUIDs.flowControl:
+                let centralID = request.central.identifier.uuidString
+                centrals[request.central.identifier] = request.central
+                let action = bulkEngine.ingestFlowControlPDU(value, from: centralID)
+                if action.pauseDurationMs > 0 {
+                    scheduleBulkPauseResume(afterMs: Int(action.pauseDurationMs))
+                }
+                drainPending()
             default:
                 break
             }
