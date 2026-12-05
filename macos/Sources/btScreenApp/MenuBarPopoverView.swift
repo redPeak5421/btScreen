@@ -41,7 +41,11 @@ public struct MenuBarPopoverView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(viewModel.isCapturing ? BTScreenTheme.captureGradient : BTScreenTheme.brandGradient)
                     .frame(width: 30, height: 30)
-                Image(systemName: viewModel.isCapturing ? "iphone.radiowaves.left.and.right" : "keyboard")
+                Image(
+                    systemName: viewModel.isCapturing
+                        ? (viewModel.activePrimaryTargetOS == .windows ? "desktopcomputer" : "iphone.radiowaves.left.and.right")
+                        : "keyboard"
+                )
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -315,12 +319,12 @@ public struct MenuBarPopoverView: View {
     }
 
     private var statusSubtext: String {
-        if viewModel.isCapturing { return "正在控制 iPhone" }
+        if viewModel.isCapturing { return "正在控制 \(viewModel.activePrimaryAlias)" }
         switch viewModel.connectionState {
         case .idle: return "未广播"
         case .advertising: return "等待连接「\(viewModel.hostBluetoothName)」"
         case .connecting: return "连接中..."
-        case .connected: return "iPhone 已连接"
+        case .connected: return "\(viewModel.activePrimaryAlias) 已连接"
         case .error: return "连接异常"
         }
     }

@@ -40,7 +40,7 @@ public struct ConnectionView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "plus.circle")
                                         .font(.system(size: 11, weight: .semibold))
-                                    Text(viewModel.isBLEAdvertisingInBackground ? "等待新手机接入…" : "连接第 2 台手机")
+                                    Text(viewModel.isBLEAdvertisingInBackground ? "等待新设备接入…" : "添加新设备")
                                 }
                             }
                             .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
@@ -120,21 +120,23 @@ public struct ConnectionView: View {
     // MARK: - Compact Horizontal Hero Control Bar
 
     private var heroControlCard: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             connectionOrb
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Text(heroHeadline)
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.9)
 
                     StatusBadgePill(
                         text: heroBadgeText,
                         color: heroAccentColor,
                         isPulsing: viewModel.isCapturing || viewModel.isAdvertising
                     )
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Text(heroSubtitle)
@@ -142,8 +144,7 @@ public struct ConnectionView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 7) {
                 if viewModel.canStartCapture {
@@ -154,6 +155,7 @@ public struct ConnectionView: View {
                             Image(systemName: viewModel.isCapturing ? "stop.circle.fill" : "keyboard.fill")
                                 .font(.system(size: 12.5, weight: .semibold))
                             Text(viewModel.isCapturing ? "返回电脑" : (viewModel.activePrimaryTargetOS == .windows ? "控制 Windows" : "控制手机"))
+                                .lineLimit(1)
                             HotkeyKeycapsView(
                                 combo: viewModel.settings.toggleHotkey,
                                 style: .accent,
@@ -161,12 +163,12 @@ public struct ConnectionView: View {
                             )
                         }
                     }
-                    .buttonStyle(TactilePillButtonStyle(variant: viewModel.isCapturing ? .stop : .capture))
+                    .buttonStyle(TactilePillButtonStyle(variant: viewModel.isCapturing ? .stop : .capture, horizontalPadding: 13))
 
                     Button("断开") {
                         viewModel.disconnect()
                     }
-                    .buttonStyle(TactilePillButtonStyle(variant: .secondary))
+                    .buttonStyle(TactilePillButtonStyle(variant: .secondary, horizontalPadding: 13))
                 } else {
                     Button {
                         if viewModel.isAdvertising {
@@ -181,7 +183,7 @@ public struct ConnectionView: View {
                                     ? "pause.circle"
                                     : "antenna.radiowaves.left.and.right"
                             )
-                            Text(viewModel.isAdvertising ? "暂停等待" : "开启手机连接")
+                            Text(viewModel.isAdvertising ? "暂停等待" : "开启蓝牙连接")
                         }
                     }
                     .buttonStyle(TactilePillButtonStyle(variant: viewModel.isAdvertising ? .secondary : .primary))
@@ -206,6 +208,7 @@ public struct ConnectionView: View {
                     .buttonStyle(TactilePillButtonStyle(variant: .secondary))
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .glassCard(
             padding: 13,
@@ -453,7 +456,7 @@ public struct ConnectionView: View {
         }
         switch viewModel.connectionState {
         case .idle: return "未开启"
-        case .advertising: return "等待手机连接"
+        case .advertising: return "等待设备连接"
         case .connecting: return "连接中"
         case .connected: return "已连接"
         case .error: return "连接异常"
@@ -498,11 +501,11 @@ public struct ConnectionView: View {
         }
         switch viewModel.connectionState {
         case .idle:
-            return "尚未开启手机连接"
+            return "尚未开启蓝牙连接"
         case .advertising:
-            return "在手机蓝牙点击「\(viewModel.hostBluetoothName)」"
+            return "在设备蓝牙点击「\(viewModel.hostBluetoothName)」"
         case .connecting:
-            return "正在连接手机…"
+            return "正在建立连接…"
         case .connected:
             if viewModel.connectedPeers.count >= 2 {
                 return "已连接 \(viewModel.connectedPeers.count) 台 · 当前控制 \(viewModel.activePrimaryAlias)"
@@ -519,13 +522,18 @@ public struct ConnectionView: View {
         }
         switch viewModel.connectionState {
         case .idle:
-            return "点右侧开启，在手机「设置 › 蓝牙」底部连接本机"
+            return "点右侧开启，在手机或 Windows 电脑的蓝牙设置中连接本机"
         case .advertising:
-            return "在手机「设置 › 蓝牙」底部点击本机名称连接"
+            return "在手机或 Windows 电脑的蓝牙设置中点击本机名称连接"
         case .connecting:
-            return "正在与手机建立蓝牙连接，请稍候"
+            return "正在建立蓝牙连接，请稍候"
         case .connected:
-            return "鼠标滑过下方绿线进入手机，也可直接拖入文件发送"
+            let primaryEdgeName = viewModel.canvasDeviceItems
+                .first(where: { $0.isPrimary })?.placement.edge.displayName ?? "边缘"
+            if viewModel.activePrimaryTargetOS == .windows {
+                return "鼠标滑过\(primaryEdgeName)绿线进入 Windows，或按快捷键立即接管"
+            }
+            return "鼠标滑过\(primaryEdgeName)绿线进入手机，也可直接拖入文件发送"
         case .error(let msg):
             return msg
         }
