@@ -870,7 +870,7 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         case .clipboardPullRequest(let request):
             handleIncomingClipboardPullRequest(request, from: peer)
 
-        case .clipboardChunk(let ticketID, _, let isFinal, let chunkData):
+        case .clipboardChunk(let ticketID, _, let isFinal, let chunkData, _):
             handleIncomingClipboardChunk(ticketID: ticketID, isFinal: isFinal, data: chunkData, from: peer, peerID: peerID)
 
         case .clipboardAck:
@@ -879,13 +879,16 @@ public final class LANWindowsTransport: HIDTransport, @unchecked Sendable {
         case .fileOffer(let offer):
             handleIncomingFileOffer(offer, from: peer)
 
-        case .fileChunk(let transferID, _, let isFinal, let chunkData):
+        case .fileChunk(let transferID, _, let isFinal, let chunkData, _):
             handleIncomingFileChunk(transferID: transferID, isFinal: isFinal, data: chunkData, from: peer, peerID: peerID)
 
-        case .fileAck(let transferID, let status):
+        case .fileAck(let transferID, let status, _, _):
             if status != 0 {
                 emitLog("远端文件接收返回异常状态（transfer=\(transferID.uuidString.prefix(8)), status=\(status)）")
             }
+
+        case .endpointCandidates, .channelUpgrade:
+            break
 
         case .clientHello, .serverHello, .clientAuth:
             break
