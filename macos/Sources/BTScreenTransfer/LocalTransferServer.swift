@@ -50,6 +50,35 @@ public enum TransferStatus: Equatable, Sendable {
     case failed(message: String)
 }
 
+/// Detailed metadata produced when staging a macOS pasteboard snapshot for cross-device paste.
+public struct StagedPasteboardSummary: Equatable, Sendable {
+    public let title: String
+    public let totalBytes: Int64
+    public let contentType: String
+    public let plainASCIIFallback: String?
+    public let offlineBase64Frame: String?
+    public let imagePNGData: Data?
+    public let originalFileURLs: [URL]
+
+    public init(
+        title: String,
+        totalBytes: Int64,
+        contentType: String,
+        plainASCIIFallback: String?,
+        offlineBase64Frame: String?,
+        imagePNGData: Data? = nil,
+        originalFileURLs: [URL] = []
+    ) {
+        self.title = title
+        self.totalBytes = totalBytes
+        self.contentType = contentType
+        self.plainASCIIFallback = plainASCIIFallback
+        self.offlineBase64Frame = offlineBase64Frame
+        self.imagePNGData = imagePNGData
+        self.originalFileURLs = originalFileURLs
+    }
+}
+
 /// Errors thrown when staging payloads or starting the local transfer listener.
 public enum LocalTransferServerError: LocalizedError, Sendable {
     case emptyFileList
@@ -113,6 +142,9 @@ public final class LocalTransferServer: @unchecked Sendable {
     private static let streamChunkSize = 64 * 1024 // 64 KB
     private static let maxHTTPHeaderBytes = 16 * 1024 // 16 KB
     private static let repullGraceSeconds: TimeInterval = 15.0
+    public static let maxPlainASCIIFallbackLength = 512
+    public static let maxOfflineBase64UTF8Bytes = 500
+    private static let bonjourHTTPServiceType = "_btscreen-http._tcp"
 
     private enum StagedPayload: Sendable {
         case file(url: URL, isTempArchive: Bool)
@@ -127,6 +159,7 @@ public final class LocalTransferServer: @unchecked Sendable {
         let dispositionType: String
         let totalBytes: Int64
         let payload: StagedPayload
+        let originalFileURLs: [URL]
         var expiresAt: Date
         var timer: DispatchSourceTimer?
 
@@ -137,6 +170,7 @@ public final class LocalTransferServer: @unchecked Sendable {
             dispositionType: String,
             totalBytes: Int64,
             payload: StagedPayload,
+            originalFileURLs: [URL] = [],
             expiresAt: Date
         ) {
             self.title = title
@@ -145,6 +179,7 @@ public final class LocalTransferServer: @unchecked Sendable {
             self.dispositionType = dispositionType
             self.totalBytes = totalBytes
             self.payload = payload
+            self.originalFileURLs = originalFileURLs
             self.expiresAt = expiresAt
         }
 
@@ -166,12 +201,14 @@ public final class LocalTransferServer: @unchecked Sendable {
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var running: Bool = false
+    private var currentStatus: TransferStatus = .idle
 
     private var fileTicket: StagedTicket?
     private var clipTicket: StagedTicket?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var signedShortcutProvider: (@Sendable (ShortcutKind) -> Data?)?
     private var statusHandler: (@Sendable (TransferStatus) -> Void)?
+    private var pullActivityHandler: (@Sendable (_ kind: ShortcutKind, _ method: String) -> Void)?
 
     public var onStatusChanged: (@Sendable (TransferStatus) -> Void)? {
         get {
@@ -182,6 +219,20 @@ public final class LocalTransferServer: @unchecked Sendable {
         set {
             stateLock.lock()
             statusHandler = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// Invoked immediately whenever an authenticated `HEAD` or `GET` request arrives on `/pull/file` or `/pull/clip`.
+    public var onPullActivity: (@Sendable (_ kind: ShortcutKind, _ method: String) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return pullActivityHandler
+        }
+        set {
+            stateLock.lock()
+            pullActivityHandler = newValue
             stateLock.unlock()
         }
     }
@@ -234,6 +285,48 @@ public final class LocalTransferServer: @unchecked Sendable {
         return running && listener != nil && boundPort > 0
     }
 
+    /// Indicates whether the active `NWListener` has `includePeerToPeer` enabled (USB/P2P support).
+    public var isPeerToPeerEnabled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return running && (listener?.parameters.includePeerToPeer ?? false)
+    }
+
+    /// Original file URLs stored in the currently active (non-expired) file drop ticket,
+    /// enabling the 1.5s AirDrop watchdog fallback to hand raw `[URL]` directly to AirDrop
+    /// without forcing iOS to unzip a temporary archive.
+    public var stagedOriginalFileURLs: [URL] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let ticket = fileTicket, Date() < ticket.expiresAt else {
+            return []
+        }
+        return ticket.originalFileURLs
+    }
+
+    /// PNG bytes of the currently staged clipboard ticket when the staged payload is an image.
+    public var stagedClipboardPNGData: Data? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let ticket = clipTicket,
+              Date() < ticket.expiresAt,
+              ticket.contentType == "image/png",
+              case .memory(let data) = ticket.payload else {
+            return nil
+        }
+        return data
+    }
+
+    internal var stagedFileStreamURL: URL? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let ticket = fileTicket,
+              case .file(let url, _) = ticket.payload else {
+            return nil
+        }
+        return url
+    }
+
     @discardableResult
     public func startIfNeeded() throws -> UInt16 {
         lifecycleLock.lock()
@@ -258,13 +351,13 @@ public final class LocalTransferServer: @unchecked Sendable {
         stateLock.unlock()
 
         if targetPort > 0, let nwPort = NWEndpoint.Port(rawValue: targetPort) {
-            if let (startedListener, resolvedPort) = tryBindListener(on: nwPort) {
+            if let (startedListener, resolvedPort) = tryBindListener(on: nwPort, advertiseBonjour: true) {
                 installRunningListener(startedListener, port: resolvedPort)
                 return resolvedPort
             }
         }
 
-        if let (fallbackListener, resolvedPort) = tryBindListener(on: .any) {
+        if let (fallbackListener, resolvedPort) = tryBindListener(on: .any, advertiseBonjour: targetPort > 0) {
             installRunningListener(fallbackListener, port: resolvedPort)
             return resolvedPort
         }
@@ -280,12 +373,17 @@ public final class LocalTransferServer: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func tryBindListener(on endpointPort: NWEndpoint.Port) -> (NWListener, UInt16)? {
+    private func tryBindListener(on endpointPort: NWEndpoint.Port, advertiseBonjour: Bool) -> (NWListener, UInt16)? {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
 
         guard let candidate = try? NWListener(using: params, on: endpointPort) else {
             return nil
+        }
+
+        if advertiseBonjour {
+            candidate.service = NWListener.Service(type: Self.bonjourHTTPServiceType)
         }
 
         let semaphore = DispatchSemaphore(value: 0)
@@ -364,6 +462,7 @@ public final class LocalTransferServer: @unchecked Sendable {
             listener = nil
             boundPort = 0
             running = false
+            currentStatus = .idle
             activeConnections.removeAll()
             fileTicket = nil
             clipTicket = nil
@@ -470,6 +569,73 @@ public final class LocalTransferServer: @unchecked Sendable {
         return false
     }
 
+    /// Enumerates active, non-loopback USB/link-local addresses (`169.254.x.x` and `fe80::...%<iface>`)
+    /// on `en*` and `bridge*` interfaces for `/setup` diagnostics without altering `lanIPv4Address()`.
+    public func enumerateUSBAndLinkLocalAddresses() -> [String] {
+        Self.filterUSBAndLinkLocalAddresses(from: NetworkCandidateEnumerator.collectLiveInterfaces())
+    }
+
+    /// Pure deterministic filter extracting active non-loopback `169.254.x.x` and `fe80::`
+    /// link-local addresses on `en*` and `bridge*` interfaces.
+    public static func filterUSBAndLinkLocalAddresses(from rawInterfaces: [RawNetworkInterfaceAddress]) -> [String] {
+        struct Entry {
+            let formatted: String
+            let isBridge: Bool
+            let isIPv6: Bool
+            let interfaceName: String
+        }
+
+        var entries: [Entry] = []
+        var seen = Set<String>()
+
+        for raw in rawInterfaces {
+            guard raw.isUp, raw.isRunning, !raw.isLoopback else { continue }
+            let trimmedName = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { continue }
+            let lowerName = trimmedName.lowercased()
+            guard lowerName.hasPrefix("en") || lowerName.hasPrefix("bridge") else { continue }
+            if NetworkCandidateEnumerator.isDeniedInterfaceName(lowerName) { continue }
+
+            let cleanIP = NetworkCandidateEnumerator.stripIPv6Zone(from: raw.ip)
+            guard !cleanIP.isEmpty else { continue }
+
+            let formatted: String
+            if raw.isIPv6 {
+                guard NetworkCandidateEnumerator.isIPv6LinkLocal(cleanIP) else { continue }
+                formatted = "\(cleanIP)%\(trimmedName)"
+            } else {
+                guard cleanIP.hasPrefix("169.254.") else { continue }
+                formatted = cleanIP
+            }
+
+            let dedupeKey = formatted.lowercased()
+            guard seen.insert(dedupeKey).inserted else { continue }
+            entries.append(
+                Entry(
+                    formatted: formatted,
+                    isBridge: lowerName.hasPrefix("bridge"),
+                    isIPv6: raw.isIPv6,
+                    interfaceName: lowerName
+                )
+            )
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.isBridge != rhs.isBridge {
+                return lhs.isBridge && !rhs.isBridge
+            }
+            if lhs.isIPv6 != rhs.isIPv6 {
+                return lhs.isIPv6 && !rhs.isIPv6
+            }
+            if lhs.interfaceName != rhs.interfaceName {
+                return lhs.interfaceName < rhs.interfaceName
+            }
+            return lhs.formatted < rhs.formatted
+        }
+
+        return entries.map(\.formatted)
+    }
+
     public func endpointURLString(for kind: ShortcutKind, useIPAddress: Bool = true) -> String {
         let (port, key) = snapshotPortAndKey()
         let host = useIPAddress ? (lanIPv4Address() ?? bonjourHostName()) : bonjourHostName()
@@ -482,6 +648,17 @@ public final class LocalTransferServer: @unchecked Sendable {
         let host = useIPAddress ? (lanIPv4Address() ?? bonjourHostName()) : bonjourHostName()
         let encodedKey = Self.percentEncodeQueryValue(key)
         return "http://\(host):\(port)/setup?key=\(encodedKey)"
+    }
+
+    /// Preferred `.local` Bonjour endpoint URL (`http://<Mac>.local:<port>/pull/<kind>?key=...`)
+    /// so iOS Shortcuts work across Wi-Fi IP changes and USB charging cable (`fe80::`) links while iPhone stays on 5G.
+    public func preferredShortcutEndpointURLString(for kind: ShortcutKind) -> String {
+        endpointURLString(for: kind, useIPAddress: false)
+    }
+
+    /// Preferred `.local` Bonjour setup guide URL (`http://<Mac>.local:<port>/setup?key=...`).
+    public func preferredSetupPageURLString() -> String {
+        setupPageURLString(useIPAddress: false)
     }
 
     private func snapshotPortAndKey() -> (port: UInt16, key: String) {
@@ -517,6 +694,7 @@ public final class LocalTransferServer: @unchecked Sendable {
             dispositionType: "attachment",
             totalBytes: prepared.totalBytes,
             payload: .file(url: prepared.streamURL, isTempArchive: prepared.isTempArchive),
+            originalFileURLs: fileURLs,
             expiresAt: expiresAt
         )
 
@@ -526,10 +704,117 @@ public final class LocalTransferServer: @unchecked Sendable {
     }
 
     public func stageCurrentPasteboard(ttlSeconds: TimeInterval = 60) throws -> (title: String, totalBytes: Int64, plainASCIIFallback: String?) {
-        _ = try startIfNeeded()
+        let detail = try stageCurrentPasteboardDetailed(ttlSeconds: ttlSeconds)
+        return (
+            title: detail.title,
+            totalBytes: detail.totalBytes,
+            plainASCIIFallback: detail.plainASCIIFallback
+        )
+    }
 
+    /// Captures and stages the current macOS pasteboard with expanded 512-char ASCII fallback,
+    /// `BTS1:<Base64>:<CRC16>` offline clipboard frame (when UTF-8 payload <= 500 bytes),
+    /// and raw PNG / file metadata for watchdog fallback handoff.
+    public func stageCurrentPasteboardDetailed(ttlSeconds: TimeInterval = 60) throws -> StagedPasteboardSummary {
+        _ = try startIfNeeded()
         let snapshot = try Self.capturePasteboardSnapshot()
-        let expiresAt = Date().addingTimeInterval(max(1, ttlSeconds))
+        return installClipboardSnapshot(snapshot, ttlSeconds: ttlSeconds)
+    }
+
+    /// Directly stages UTF-8 clipboard text (for offline/testable flows without mutating `NSPasteboard.general`).
+    public func stageClipboardText(_ text: String, ttlSeconds: TimeInterval = 60) throws -> StagedPasteboardSummary {
+        guard !text.isEmpty else {
+            throw LocalTransferServerError.emptyPasteboard
+        }
+        _ = try startIfNeeded()
+        let snapshot = Self.buildTextPasteboardSnapshot(text)
+        return installClipboardSnapshot(snapshot, ttlSeconds: ttlSeconds)
+    }
+
+    /// Directly stages PNG clipboard bytes (for offline/testable flows without mutating `NSPasteboard.general`).
+    public func stageClipboardPNG(_ pngData: Data, ttlSeconds: TimeInterval = 60) throws -> StagedPasteboardSummary {
+        guard !pngData.isEmpty else {
+            throw LocalTransferServerError.emptyPasteboard
+        }
+        _ = try startIfNeeded()
+        let snapshot = Self.buildPNGPasteboardSnapshot(pngData)
+        return installClipboardSnapshot(snapshot, ttlSeconds: ttlSeconds)
+    }
+
+    /// Immediately cancels a staged ticket's expiry timer, clears it from the server, deletes any
+    /// temporary `.zip` archive (leaving original user files untouched), and resets status to `.idle`
+    /// if the server was still waiting for that ticket to be pulled.
+    public func cancelStagedTicket(for kind: ShortcutKind) {
+        let (removed, shouldResetToIdle): (StagedTicket?, Bool) = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            let existing: StagedTicket?
+            switch kind {
+            case .fileDrop:
+                existing = fileTicket
+                fileTicket = nil
+            case .clipboardPaste:
+                existing = clipTicket
+                clipTicket = nil
+            }
+            guard let existing else {
+                return (nil, false)
+            }
+            let wasWaitingOnThisTicket: Bool
+            if case .readyWaitingPull(let waitingTitle, _) = currentStatus, waitingTitle == existing.title {
+                wasWaitingOnThisTicket = true
+            } else {
+                wasWaitingOnThisTicket = false
+            }
+            return (existing, wasWaitingOnThisTicket)
+        }()
+
+        guard let removed else { return }
+        removed.timer?.cancel()
+        removed.cleanupTempFiles()
+        if shouldResetToIdle {
+            emitStatus(.idle)
+        }
+    }
+
+    /// Sanitizes short pure-ASCII text for direct BLE HID typing:
+    /// - Returns `nil` if any scalar is non-ASCII (`> 0x7F`).
+    /// - Preserves printable ASCII (`0x20...0x7E`), `\n` (`0x0A`), and `\t` (`0x09`).
+    /// - Strips other ASCII control characters (`0x00..<0x20` except `\t`/`\n`, plus `0x7F`).
+    /// - Returns `nil` if the cleaned result is empty or exceeds `maxLength` (default `512`).
+    public static func sanitizePlainASCIIFallback(
+        _ text: String,
+        maxLength: Int = maxPlainASCIIFallbackLength
+    ) -> String? {
+        guard maxLength > 0, !text.isEmpty else {
+            return nil
+        }
+
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(min(text.unicodeScalars.count, maxLength))
+
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            if value > 0x7F {
+                return nil
+            }
+            if (value >= 0x20 && value <= 0x7E) || value == 0x0A || value == 0x09 {
+                scalars.append(scalar)
+                if scalars.count > maxLength {
+                    return nil
+                }
+            }
+        }
+
+        guard !scalars.isEmpty else {
+            return nil
+        }
+        return String(scalars)
+    }
+
+    private func installClipboardSnapshot(_ snapshot: PasteboardSnapshot, ttlSeconds: TimeInterval) -> StagedPasteboardSummary {
+        let effectiveTTL = max(1, ttlSeconds)
+        let expiresAt = Date().addingTimeInterval(effectiveTTL)
 
         let ticket = StagedTicket(
             title: snapshot.title,
@@ -538,15 +823,20 @@ public final class LocalTransferServer: @unchecked Sendable {
             dispositionType: snapshot.dispositionType,
             totalBytes: snapshot.totalBytes,
             payload: snapshot.payload,
+            originalFileURLs: snapshot.originalFileURLs,
             expiresAt: expiresAt
         )
 
-        installTicket(ticket, for: .clipboardPaste, ttlSeconds: max(1, ttlSeconds))
+        installTicket(ticket, for: .clipboardPaste, ttlSeconds: effectiveTTL)
         emitStatus(.readyWaitingPull(title: snapshot.title, expiresAt: expiresAt))
-        return (
+        return StagedPasteboardSummary(
             title: snapshot.title,
             totalBytes: snapshot.totalBytes,
-            plainASCIIFallback: snapshot.plainASCIIFallback
+            contentType: snapshot.contentType,
+            plainASCIIFallback: snapshot.plainASCIIFallback,
+            offlineBase64Frame: snapshot.offlineBase64Frame,
+            imagePNGData: snapshot.imagePNGData,
+            originalFileURLs: snapshot.originalFileURLs
         )
     }
 
@@ -645,9 +935,19 @@ public final class LocalTransferServer: @unchecked Sendable {
         let callback: (@Sendable (TransferStatus) -> Void)? = {
             stateLock.lock()
             defer { stateLock.unlock() }
+            currentStatus = status
             return statusHandler
         }()
         callback?(status)
+    }
+
+    private func emitPullActivity(kind: ShortcutKind, method: String) {
+        let callback: (@Sendable (_ kind: ShortcutKind, _ method: String) -> Void)? = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return pullActivityHandler
+        }()
+        callback?(kind, method)
     }
 
     // MARK: - File & Pasteboard Preparation Helpers
@@ -777,6 +1077,9 @@ public final class LocalTransferServer: @unchecked Sendable {
         let totalBytes: Int64
         let payload: StagedPayload
         let plainASCIIFallback: String?
+        let offlineBase64Frame: String?
+        let imagePNGData: Data?
+        let originalFileURLs: [URL]
     }
 
     private enum RawPasteboardCapture {
@@ -784,6 +1087,43 @@ public final class LocalTransferServer: @unchecked Sendable {
         case pngData(Data)
         case text(String)
         case empty
+    }
+
+    private static func buildPNGPasteboardSnapshot(_ pngBytes: Data) -> PasteboardSnapshot {
+        let filename = "Mac剪贴板图片.png"
+        return PasteboardSnapshot(
+            title: filename,
+            filename: filename,
+            contentType: "image/png",
+            dispositionType: "inline",
+            totalBytes: Int64(pngBytes.count),
+            payload: .memory(data: pngBytes),
+            plainASCIIFallback: nil,
+            offlineBase64Frame: nil,
+            imagePNGData: pngBytes,
+            originalFileURLs: []
+        )
+    }
+
+    private static func buildTextPasteboardSnapshot(_ string: String) -> PasteboardSnapshot {
+        let utf8Data = Data(string.utf8)
+        let asciiFallback = sanitizePlainASCIIFallback(string, maxLength: maxPlainASCIIFallbackLength)
+        let offlineFrame = ShortcutProvisioner.encodeOfflineClipboardFrame(
+            string,
+            maxUTF8Bytes: maxOfflineBase64UTF8Bytes
+        )
+        return PasteboardSnapshot(
+            title: "Mac 剪贴板文本（\(utf8Data.count) 字节）",
+            filename: "clipboard.txt",
+            contentType: "text/plain; charset=utf-8",
+            dispositionType: "inline",
+            totalBytes: Int64(utf8Data.count),
+            payload: .memory(data: utf8Data),
+            plainASCIIFallback: asciiFallback,
+            offlineBase64Frame: offlineFrame,
+            imagePNGData: nil,
+            originalFileURLs: []
+        )
     }
 
     private static func capturePasteboardSnapshot() throws -> PasteboardSnapshot {
@@ -807,35 +1147,17 @@ public final class LocalTransferServer: @unchecked Sendable {
                 dispositionType: "attachment",
                 totalBytes: filePayload.totalBytes,
                 payload: .file(url: filePayload.streamURL, isTempArchive: filePayload.isTempArchive),
-                plainASCIIFallback: nil
+                plainASCIIFallback: nil,
+                offlineBase64Frame: nil,
+                imagePNGData: nil,
+                originalFileURLs: urls
             )
 
         case .pngData(let pngBytes):
-            let filename = "Mac剪贴板图片.png"
-            return PasteboardSnapshot(
-                title: filename,
-                filename: filename,
-                contentType: "image/png",
-                dispositionType: "inline",
-                totalBytes: Int64(pngBytes.count),
-                payload: .memory(data: pngBytes),
-                plainASCIIFallback: nil
-            )
+            return buildPNGPasteboardSnapshot(pngBytes)
 
         case .text(let string):
-            let utf8Data = Data(string.utf8)
-            let isPrintableShortASCII = !string.isEmpty
-                && string.count <= 180
-                && string.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
-            return PasteboardSnapshot(
-                title: "Mac 剪贴板文本（\(utf8Data.count) 字节）",
-                filename: "clipboard.txt",
-                contentType: "text/plain; charset=utf-8",
-                dispositionType: "inline",
-                totalBytes: Int64(utf8Data.count),
-                payload: .memory(data: utf8Data),
-                plainASCIIFallback: isPrintableShortASCII ? string : nil
-            )
+            return buildTextPasteboardSnapshot(string)
 
         case .empty:
             throw LocalTransferServerError.emptyPasteboard
@@ -1074,8 +1396,10 @@ public final class LocalTransferServer: @unchecked Sendable {
 
         switch request.path {
         case "/pull/file":
+            emitPullActivity(kind: .fileDrop, method: request.method)
             handlePullFile(request: request, key: expectedKey, isHead: isHead, on: connection)
         case "/pull/clip":
+            emitPullActivity(kind: .clipboardPaste, method: request.method)
             handlePullClip(request: request, key: expectedKey, isHead: isHead, on: connection)
         case "/shortcut/file.shortcut":
             handleShortcutDownload(kind: .fileDrop, key: expectedKey, isHead: isHead, on: connection)
@@ -1285,9 +1609,13 @@ public final class LocalTransferServer: @unchecked Sendable {
         let hostHeader = request.headers["host"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseAuthority: String
         if let hostHeader, !hostHeader.isEmpty {
-            baseAuthority = hostHeader.contains(":") ? hostHeader : "\(hostHeader):\(port)"
+            if hostHeader.hasPrefix("[") {
+                baseAuthority = hostHeader.hasSuffix("]") ? "\(hostHeader):\(port)" : hostHeader
+            } else {
+                baseAuthority = hostHeader.contains(":") ? hostHeader : "\(hostHeader):\(port)"
+            }
         } else {
-            let host = lanIPv4Address() ?? bonjourHostName()
+            let host = bonjourHostName()
             baseAuthority = "\(host):\(port)"
         }
 
@@ -1296,6 +1624,7 @@ public final class LocalTransferServer: @unchecked Sendable {
         let clipPullURL = "http://\(baseAuthority)/pull/clip?key=\(encodedKey)"
         let fileShortcutURL = "/shortcut/file.shortcut?key=\(encodedKey)"
         let clipShortcutURL = "/shortcut/clip.shortcut?key=\(encodedKey)"
+        let usbLinkLocalAddresses = enumerateUSBAndLinkLocalAddresses()
 
         let isManualHint = request.queryItems.contains(where: { $0.name == "manual" && $0.value == "1" })
         let html = Self.buildSetupHTML(
@@ -1303,7 +1632,8 @@ public final class LocalTransferServer: @unchecked Sendable {
             clipPullURL: clipPullURL,
             fileShortcutHref: fileShortcutURL,
             clipShortcutHref: clipShortcutURL,
-            showManualBanner: isManualHint
+            showManualBanner: isManualHint,
+            usbLinkLocalAddresses: usbLinkLocalAddresses
         )
 
         sendSimpleResponse(
@@ -1641,12 +1971,27 @@ public final class LocalTransferServer: @unchecked Sendable {
         clipPullURL: String,
         fileShortcutHref: String,
         clipShortcutHref: String,
-        showManualBanner: Bool = false
+        showManualBanner: Bool = false,
+        usbLinkLocalAddresses: [String] = []
     ) -> String {
         let escapedFileURL = escapeHTML(filePullURL)
         let escapedClipURL = escapeHTML(clipPullURL)
         let escapedFileHref = escapeHTML(fileShortcutHref)
         let escapedClipHref = escapeHTML(clipShortcutHref)
+        let diagnosticHTML: String
+        if !usbLinkLocalAddresses.isEmpty {
+            let items = usbLinkLocalAddresses.map { escapeHTML($0) }.joined(separator: "<br>")
+            diagnosticHTML = """
+            <div class="card">
+                <span class="step">USB / 点对点链路诊断（不断 5G / 免同 Wi‑Fi）</span>
+                <h2>已检测到的链路本地直连地址</h2>
+                <p>插入 USB-C / Lightning 充电线或雷电桥接时，系统会自动通过 <code>.local</code> 解析以下链路本地通道，全程不影响手机 5G 或电脑外网：</p>
+                <div class="url-box">\(items)</div>
+            </div>
+            """
+        } else {
+            diagnosticHTML = ""
+        }
         let bannerHTML = showManualBanner
             ? """
             <div class="card" style="border-color: var(--accent);">
@@ -1798,6 +2143,7 @@ public final class LocalTransferServer: @unchecked Sendable {
                 • <strong>按钮 4</strong> 选「<strong>btScreen收文件</strong>」<br>
                 • <strong>按钮 5</strong> 选「<strong>btScreen跨机粘贴</strong>」</p>
             </div>
+            \(diagnosticHTML)
         </div>
         <script>
         function copyText(sourceId, toastId) {

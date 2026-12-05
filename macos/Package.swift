@@ -35,7 +35,7 @@ let package = Package(
         ),
         .target(
             name: "BTScreenLAN",
-            dependencies: ["BTScreenCore"],
+            dependencies: ["BTScreenCore", "BTScreenTransfer"],
             path: "Sources/BTScreenLAN",
             linkerSettings: [
                 .linkedFramework("Network"),
@@ -64,7 +64,8 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SystemConfiguration"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("CoreWLAN")
             ]
         ),
         .target(
