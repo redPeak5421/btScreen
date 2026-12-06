@@ -175,3 +175,78 @@ Mouse button bitmask (`HIDMouseButtons`):
 3. USB HID Usage Page `0x07` ↔ Windows PS/2 Set-1 Scancode (+ `extended` flag) verification cases.
 
 Both `macos` (`swift test`) and `windows` (`cargo test`) MUST pass against `protocol/test_vectors.json`.
+
+---
+
+## 5. Wire Protocol v1.1 Backward-Compatible Extensions
+
+Wire Protocol v1.1 extends v1.0 for non-intrusive multi-path transfers (BLE 5.x Bulk GATT / L2CAP, BLE out-of-band direct-connect candidate exchange, ephemeral SCC Wi-Fi Direct negotiation, LZ4/LZFSE chunk compression, and resumable file transfers) while maintaining **100% wire compatibility** with v1.0 peers:
+
+1. **Zero Handshake / Record Framing Changes**: `0x01 ClientHello`, `0x02 ServerHello`, `0x03 ClientAuth`, `protocol_version = 0x01`, and the `[4B BE Length][ChaCha20-Poly1305 Ciphertext || 16B Tag]` record layout are unchanged.
+2. **Optional Capability Discovery (`0x10 DeviceInfo`)**: v1.1 peers add optional JSON keys `"protocol_minor": 1` and `"capabilities": ["ble_bulk_v1", "ice_oob_v1", "scc_upgrade_v1", "file_resume_v1", "lz4", "lzfse"]`. Legacy v1.0 decoders ignore unknown keys and omit these fields cleanly.
+3. **Encrypted-Only Extensions**: All v1.1 frames (`0x16`, `0x17`, extended `0x30..0x36`) MUST only be transmitted inside an authenticated ChaCha20-Poly1305 session.
+
+### 5.1 Multi-Path Control & Negotiation Frames (`0x16..0x17`)
+
+| Type | Name | Payload Format |
+| :--- | :--- | :--- |
+| `0x16` | `EndpointCandidates` | UTF-8 JSON containing `generation_id`, `ttl_ms`, optional `wifi_sta` (`connected`, `band`, `channel`, `bandwidth_mhz`, `supports_scc_go`), prioritized `candidates[]` (`id`, `kind`, `ip`, `port`, `transport`, optional `scope_hint`, `priority`, optional `mtu`), optional `ltk_fingerprint_sha256_prefix`, and optional single-use `oob_bootstrap_token_b64`. |
+| `0x17` | `ChannelUpgrade` | `[1B action][16B upgrade_uuid (RFC4122 BE)][0..N bytes UTF-8 JSON body]` |
+
+`0x17 ChannelUpgrade` `action` values:
+- `0x01 = Req`: JSON body `{ "target_tier", "transfer_id", "payload_bytes", "local_sta_channel"?, "local_sta_band"?, "can_join_without_drop" }`. On single-radio macOS with an active Wi-Fi STA association, `can_join_without_drop` MUST be `false`.
+- `0x02 = Ack`: JSON body `{ "status", "operating_channel"?, "scc_locked"?, "ephemeral_ssid"?, "ephemeral_psk"?, "link_local_ipv6"?, "apipa_ipv4"?, "port"?, "idle_teardown_sec"? }`. Rejection statuses include `"rejected_mcc_risk"`, `"rejected_single_radio_drop"`, and `"unsupported"`. Ephemeral credentials MUST NEVER be persisted or logged.
+- `0x03 = Ready`: Signals that the upgraded bearer passed handshake & heartbeat checks and is ready to carry or resume `transfer_id`.
+- `0x04 = Teardown`: Signals immediate release of ephemeral interface credentials (e.g. after 5s idle timeout).
+
+### 5.2 Clipboard & File Transfer v1.1 Extensions (`0x30..0x36`)
+
+- **`0x30 ClipboardTicket`**: Optional JSON keys `"original_byte_length"` (`u64`) and `"compression"` (`"none" | "webp" | "jpeg" | "png_resized" | "lz4" | "lzfse"`).
+- **`0x31 ClipboardPullRequest`**: `"preferred_mime"` is optional when the receiver accepts the sender's default representation.
+- **`0x34 FileOffer`**: Optional JSON keys `"resume_offset"` (`u64`), `"chunk_size"` (`u32`), `"compression"` (`"none" | "lz4" | "lzfse"`), and `"content_mime"` (`string`). `sha256_hex` ALWAYS remains the SHA-256 of the complete uncompressed original file.
+- **`0x32 ClipboardChunk` / `0x35 FileChunk` `flags` Bitfield**:
+  - `0x01` (`CHUNK_FLAG_FINAL`): Final chunk (identical to v1.0).
+  - `0x02` (`CHUNK_FLAG_COMPRESSED_LZ4`): Chunk payload is `[4B BE u32 uncompressed_len][LZ4 raw block]`.
+  - `0x04` (`CHUNK_FLAG_COMPRESSED_LZFSE`): Chunk payload is `[4B BE u32 uncompressed_len][LZFSE payload]`.
+  - `0x08` (`CHUNK_FLAG_RESUME_SYNC`): Chunk payload is prefixed with `[8B BE u64 byte_offset]` before the (optionally compressed) chunk body to align cross-bearer resume.
+- **`0x36 FileAck` Dual-Length Resume Format**:
+  - **v1.0 (17-byte payload / 18-byte wire frame)**: `[0x36][16B transfer_uuid][1B status (0=ok, 1=rejected, 2=checksum_mismatch)]`.
+  - **v1.1 Resume Accepted (57-byte payload / 58-byte wire frame, `status == 0x03`)**:
+    ```text
+    [0]      0x36             (FrameType = FileAck)
+    [1..17]  transfer_uuid    (16B RFC4122 BE)
+    [17]     0x03             (status = ResumeAccepted)
+    [18..26] confirmed_offset (8B BE u64: contiguous verified bytes in receiver .part file)
+    [26..58] partial_sha256   (32B raw SHA-256 of bytes [0..confirmed_offset))
+    ```
+
+### 5.3 BLE Bulk GATT Framing & Flow Control
+
+When encrypted Wire Protocol records traverse the Custom BLE Bulk GATT Service (`B75C0001-4E54-4B31-9A20-0000B75C0001`), each ATT notification / write-without-response carries an **8-byte `BLEBulkFragmentHeader`** followed by `1 .. (MTU - 3 - 8)` payload bytes:
+
+```text
+[0]     (ver << 4) | flags   (ver = 0x1; flags: 0x01=START, 0x02=END, 0x04=ACK_REQ)
+[1]     channel_id           (0x00=Control, 0x01=Clipboard, 0x02=File)
+[2..4]  record_seq           (2B BE u16)
+[4..6]  frag_index           (2B BE u16)
+[6..8]  frag_total           (2B BE u16, >= 1)
+[8..N]  fragment_payload
+```
+
+The `FLOW_CONTROL` characteristic uses fixed **6-byte `BLEBulkFlowControlPDU`** messages:
+
+```text
+[0]     op         (0x01=GRANT_CREDITS, 0x02=NACK_FRAG, 0x03=PAUSE_FOR_HID)
+[1]     channel_id
+[2..4]  value_a    (2B BE u16: credits | missing record_seq | pause_ms)
+[4..6]  value_b    (2B BE u16: 0       | starting missing frag_index | 0)
+```
+
+### 5.4 v1.1 Golden Test Vectors
+
+`protocol/test_vectors.json` appends a top-level `"v1_1_vectors"` section (without altering any v1.0 `binary_frames`, `crypto_handshake`, or `scancode_mappings` entries) covering:
+1. `endpoint_candidates_v11` (`0x16` JSON encoding + deterministic priority sorting)
+2. `channel_upgrade_v11` (`0x17` `Req`, `Ack`, `Ready`, and `Teardown` binary+JSON frames)
+3. `file_ack_resume_compat` (`0x36` 17-byte v1.0 & 57-byte v1.1 `status=0x03` resume acks)
+4. `ble_bulk_fragment_reassembly` (`MTU=247` & `MTU=517` 65,574-byte fragmentation, out-of-order reassembly, and `NACK_FRAG` recovery)
+

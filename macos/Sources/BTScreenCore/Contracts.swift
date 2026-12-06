@@ -280,6 +280,8 @@ public struct ConnectedHIDPeer: Identifiable, Equatable, Sendable {
     public var targetOS: TargetOperatingSystem
     public var remoteDisplays: [RemoteDisplayDescriptor]
     public var displayName: String?
+    public var hasResolvedOS: Bool
+    public var detectedFormFactor: DeviceFormFactorPreset?
 
     public init(
         id: String,
@@ -291,7 +293,9 @@ public struct ConnectedHIDPeer: Identifiable, Equatable, Sendable {
         transportKind: TransportKind = .ble,
         targetOS: TargetOperatingSystem = .ios,
         remoteDisplays: [RemoteDisplayDescriptor] = [],
-        displayName: String? = nil
+        displayName: String? = nil,
+        hasResolvedOS: Bool = false,
+        detectedFormFactor: DeviceFormFactorPreset? = nil
     ) {
         self.id = id
         self.mouseSubscribed = mouseSubscribed
@@ -303,6 +307,8 @@ public struct ConnectedHIDPeer: Identifiable, Equatable, Sendable {
         self.targetOS = targetOS
         self.remoteDisplays = remoteDisplays
         self.displayName = displayName
+        self.hasResolvedOS = hasResolvedOS
+        self.detectedFormFactor = detectedFormFactor
     }
 
     public var shortCode: String {

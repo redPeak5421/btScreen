@@ -357,17 +357,24 @@ public struct TactilePillButtonStyle: ButtonStyle {
 
     public let variant: TactilePillVariant
     public let compact: Bool
+    public let horizontalPadding: CGFloat?
 
-    public init(variant: TactilePillVariant = .primary, compact: Bool = false) {
+    public init(
+        variant: TactilePillVariant = .primary,
+        compact: Bool = false,
+        horizontalPadding: CGFloat? = nil
+    ) {
         self.variant = variant
         self.compact = compact
+        self.horizontalPadding = horizontalPadding
     }
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: compact ? 12 : 13, weight: .semibold))
+            .lineLimit(1)
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, compact ? 12 : 16)
+            .padding(.horizontal, horizontalPadding ?? (compact ? 12 : 16))
             .frame(height: compact ? BTScreenTheme.compactButtonHeight : BTScreenTheme.buttonHeight)
             .background {
                 Capsule(style: .continuous)

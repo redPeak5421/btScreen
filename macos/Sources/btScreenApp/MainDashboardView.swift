@@ -139,14 +139,21 @@ public struct MainDashboardView: View {
                 Button {
                     viewModel.toggleCapture()
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: viewModel.isCapturing ? "stop.fill" : "play.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text(viewModel.isCapturing ? "返回电脑" : "开始控制")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Spacer(minLength: 0)
+                    HStack(spacing: 0) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: viewModel.isCapturing ? "stop.fill" : "play.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(viewModel.isCapturing ? "返回电脑" : "开始控制")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .layoutPriority(1)
+                        Spacer(minLength: 4)
                         Text(viewModel.settings.toggleHotkey.displayString)
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .opacity(0.85)
                     }
                     .frame(maxWidth: .infinity)
@@ -154,12 +161,13 @@ public struct MainDashboardView: View {
                 .buttonStyle(
                     TactilePillButtonStyle(
                         variant: viewModel.isCapturing ? .stop : .capture,
-                        compact: true
+                        compact: true,
+                        horizontalPadding: 9
                     )
                 )
             }
         }
-        .padding(10)
+        .padding(9)
         .background {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(.regularMaterial)

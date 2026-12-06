@@ -48,6 +48,12 @@ public struct ShortcutProvisioner: Sendable {
     public static let importQuestionPrompt =
         "请输入 Mac 端 btScreen 专属连接地址（可点 Mac 端「蓝牙自动填入地址」自动输入）："
 
+    public static let offlineClipboardShortcutDisplayName = "btScreen离线剪贴板"
+    public static let offlineClipboardShortcutFileName = "btScreen离线剪贴板.shortcut"
+    public static let offlineClipboardBundledTemplateName = "btscreen_offline_clip.shortcut"
+    public static let offlineClipboardFramePrefix = "BTS1"
+    public static let defaultOfflineClipboardMaxUTF8Bytes = 500
+
     public init() {}
 
     // MARK: - 1. Workflow Binary Plist Builder
@@ -162,6 +168,159 @@ public struct ShortcutProvisioner: Sendable {
         )
     }
 
+    /// Builds an Apple Shortcuts binary plist for the offline Bluetooth Base64 clipboard decoder
+    /// (`btScreen离线剪贴板.shortcut`, §4.2):
+    /// `Ask for Input (Text)` -> `Split Text (":")` -> `Get Item at Index (2)` ->
+    /// `Base64 Decode` -> `Set Clipboard (Local Only)`.
+    public static func buildOfflineBase64ClipboardShortcutPlistData() throws -> Data {
+        let askUUID = UUID().uuidString
+        let splitUUID = UUID().uuidString
+        let itemUUID = UUID().uuidString
+        let decodeUUID = UUID().uuidString
+
+        let action0Ask: [String: Any] = [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.ask",
+            "WFWorkflowActionParameters": [
+                "UUID": askUUID,
+                "WFInputType": "Text",
+                "WFAskActionPrompt": "等待 Mac 蓝牙离线输入剪贴板帧（BTS1:...）"
+            ] as [String: Any]
+        ]
+
+        let askOutputRef: [String: Any] = [
+            "Value": [
+                "OutputName": "提供的输入",
+                "OutputUUID": askUUID,
+                "Type": "ActionOutput"
+            ] as [String: Any],
+            "WFSerializationType": "WFTextTokenAttachment"
+        ]
+
+        let action1Split: [String: Any] = [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.text.split",
+            "WFWorkflowActionParameters": [
+                "UUID": splitUUID,
+                "text": askOutputRef,
+                "WFTextSeparator": "Custom",
+                "WFTextCustomSeparator": ":"
+            ] as [String: Any]
+        ]
+
+        let splitOutputRef: [String: Any] = [
+            "Value": [
+                "OutputName": "拆分文本",
+                "OutputUUID": splitUUID,
+                "Type": "ActionOutput"
+            ] as [String: Any],
+            "WFSerializationType": "WFTextTokenAttachment"
+        ]
+
+        let action2GetItem: [String: Any] = [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.getitemfromlist",
+            "WFWorkflowActionParameters": [
+                "UUID": itemUUID,
+                "WFInput": splitOutputRef,
+                "WFItemSpecifier": "Item At Index",
+                "WFItemIndex": 2
+            ] as [String: Any]
+        ]
+
+        let itemOutputRef: [String: Any] = [
+            "Value": [
+                "OutputName": "列表中的项目",
+                "OutputUUID": itemUUID,
+                "Type": "ActionOutput"
+            ] as [String: Any],
+            "WFSerializationType": "WFTextTokenAttachment"
+        ]
+
+        let action3Base64Decode: [String: Any] = [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.base64encode",
+            "WFWorkflowActionParameters": [
+                "UUID": decodeUUID,
+                "WFInput": itemOutputRef,
+                "WFEncodeMode": "Decode"
+            ] as [String: Any]
+        ]
+
+        let decodeOutputRef: [String: Any] = [
+            "Value": [
+                "OutputName": "Base64编码",
+                "OutputUUID": decodeUUID,
+                "Type": "ActionOutput"
+            ] as [String: Any],
+            "WFSerializationType": "WFTextTokenAttachment"
+        ]
+
+        let action4SetClipboard: [String: Any] = [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setclipboard",
+            "WFWorkflowActionParameters": [
+                "WFInput": decodeOutputRef,
+                "WFLocalOnly": true
+            ] as [String: Any]
+        ]
+
+        let workflowDict: [String: Any] = [
+            "WFWorkflowMinimumClientVersionString": "900",
+            "WFWorkflowMinimumClientVersion": 900,
+            "WFWorkflowClientVersion": "2302.0.4",
+            "WFWorkflowIcon": [
+                "WFWorkflowIconStartColor": 463_140_863,
+                "WFWorkflowIconGlyphNumber": 59_771
+            ] as [String: Any],
+            "WFWorkflowTypes": [
+                "NCWidget",
+                "ActionExtension"
+            ],
+            "WFWorkflowInputContentItemClasses": [
+                "WFAppStoreAppContentItem",
+                "WFGenericFileContentItem",
+                "WFImageContentItem",
+                "WFStringContentItem",
+                "WFURLContentItem"
+            ],
+            "WFWorkflowImportQuestions": [] as [[String: Any]],
+            "WFWorkflowActions": [
+                action0Ask,
+                action1Split,
+                action2GetItem,
+                action3Base64Decode,
+                action4SetClipboard
+            ]
+        ]
+
+        do {
+            return try PropertyListSerialization.data(
+                fromPropertyList: workflowDict,
+                format: .binary,
+                options: 0
+            )
+        } catch {
+            throw ShortcutProvisionerError.plistSerializationFailed(error.localizedDescription)
+        }
+    }
+
+    /// Generates and signs `btScreen离线剪贴板.shortcut` using `/usr/bin/shortcuts sign --mode anyone`,
+    /// falling back to a pre-signed bundled template if present. Returns `nil` when signing is unavailable.
+    public static func provisionOfflineClipboardShortcut() -> URL? {
+        if let plistData = try? buildOfflineBase64ClipboardShortcutPlistData() {
+            if case .success(let signedURL) = signPlistDataSync(
+                plistData: plistData,
+                tag: "offline-clip",
+                displayName: offlineClipboardShortcutDisplayName
+            ) {
+                return signedURL
+            }
+        }
+        return locateBundledSignedTemplate(named: offlineClipboardBundledTemplateName)
+            ?? locateBundledSignedTemplate(named: offlineClipboardShortcutFileName)
+    }
+
+    /// Generates and signs `btScreen离线剪贴板.shortcut` for offline BLE Base64 clipboard decoding.
+    public func provisionOfflineClipboardShortcut() -> URL? {
+        Self.provisionOfflineClipboardShortcut()
+    }
+
     // MARK: - 2. Dual-Mode Shortcut Preparation
 
     public static func prepareShortcut(
@@ -257,7 +416,10 @@ public struct ShortcutProvisioner: Sendable {
 
     /// Searches `Bundle.main` (`Resources/Shortcuts/`) and `./build/Shortcuts/` for a pre-signed `AEA1` `.shortcut`.
     public static func locateBundledSignedTemplate(for kind: ShortcutKind) -> URL? {
-        let fileName = kind.resourceFileName
+        locateBundledSignedTemplate(named: kind.resourceFileName)
+    }
+
+    private static func locateBundledSignedTemplate(named fileName: String) -> URL? {
         var candidates: [URL] = []
 
         if let subURL = Bundle.main.url(forResource: fileName, withExtension: nil, subdirectory: "Shortcuts") {
@@ -292,12 +454,6 @@ public struct ShortcutProvisioner: Sendable {
         kind: ShortcutKind,
         endpointURL: String
     ) -> Result<URL, Error> {
-        let fm = FileManager.default
-        let shortcutsBinary = URL(fileURLWithPath: "/usr/bin/shortcuts")
-        guard fm.isExecutableFile(atPath: shortcutsBinary.path) else {
-            return .failure(DynamicSigningFailure(message: "系统未包含 /usr/bin/shortcuts 签名工具"))
-        }
-
         let plistData: Data
         do {
             plistData = try buildWorkflowPlistData(
@@ -309,9 +465,27 @@ public struct ShortcutProvisioner: Sendable {
             return .failure(error)
         }
 
+        return signPlistDataSync(
+            plistData: plistData,
+            tag: kind.rawValue,
+            displayName: kind.shortcutDisplayName
+        )
+    }
+
+    private static func signPlistDataSync(
+        plistData: Data,
+        tag: String,
+        displayName: String
+    ) -> Result<URL, Error> {
+        let fm = FileManager.default
+        let shortcutsBinary = URL(fileURLWithPath: "/usr/bin/shortcuts")
+        guard fm.isExecutableFile(atPath: shortcutsBinary.path) else {
+            return .failure(DynamicSigningFailure(message: "系统未包含 /usr/bin/shortcuts 签名工具"))
+        }
+
         let uuid = UUID().uuidString
-        let inURL = URL(fileURLWithPath: "/tmp/btscreen-unsigned-\(kind.rawValue)-\(uuid).shortcut")
-        let rawOutURL = URL(fileURLWithPath: "/tmp/btscreen-signed-raw-\(kind.rawValue)-\(uuid).shortcut")
+        let inURL = URL(fileURLWithPath: "/tmp/btscreen-unsigned-\(tag)-\(uuid).shortcut")
+        let rawOutURL = URL(fileURLWithPath: "/tmp/btscreen-signed-raw-\(tag)-\(uuid).shortcut")
         defer {
             try? fm.removeItem(at: inURL)
         }
@@ -387,7 +561,7 @@ public struct ShortcutProvisioner: Sendable {
 
         // Place under a clean directory with the user-facing shortcut name so AirDrop imports with the exact title.
         let namedDir = URL(fileURLWithPath: "/tmp/btscreen-signed-\(uuid)", isDirectory: true)
-        let namedFileURL = namedDir.appendingPathComponent("\(kind.shortcutDisplayName).shortcut")
+        let namedFileURL = namedDir.appendingPathComponent("\(displayName).shortcut")
         do {
             try fm.createDirectory(at: namedDir, withIntermediateDirectories: true)
             try fm.moveItem(at: rawOutURL, to: namedFileURL)
@@ -423,9 +597,88 @@ public struct ShortcutProvisioner: Sendable {
         return true
     }
 
-    // MARK: - 4. US-ANSI ASCII -> BLE HID Keystroke Encoder
+    // MARK: - 4. Offline Base64 Clipboard Frame (`BTS1:<Base64>:<CRC16>`, §4.2)
 
-    /// Maps every printable US-ANSI ASCII character (`0x20`...`0x7E`, plus `\n`/`\r`/`\t`)
+    /// Computes standard CRC-16/CCITT-FALSE (polynomial `0x1021`, init `0xFFFF`, no reflection, xorout `0x0000`).
+    /// Standard check value: `crc16CCITT(Data("123456789".utf8)) == 0x29B1`.
+    public static func crc16CCITT(_ data: Data) -> UInt16 {
+        var crc: UInt16 = 0xFFFF
+        for byte in data {
+            crc ^= UInt16(byte) << 8
+            for _ in 0..<8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x1021
+                } else {
+                    crc <<= 1
+                }
+            }
+        }
+        return crc
+    }
+
+    /// Encodes short UTF-8 clipboard text into a pure-ASCII `BTS1:<Base64>:<CRC16>` frame suitable
+    /// for offline BLE HID keyboard transmission to the `btScreen离线剪贴板` Apple Shortcut.
+    ///
+    /// Returns `nil` if `text` is empty or its UTF-8 byte length exceeds `maxUTF8Bytes` (default `500`).
+    public static func encodeOfflineClipboardFrame(
+        _ text: String,
+        maxUTF8Bytes: Int = defaultOfflineClipboardMaxUTF8Bytes
+    ) -> String? {
+        guard maxUTF8Bytes > 0, !text.isEmpty else {
+            return nil
+        }
+        let utf8Data = Data(text.utf8)
+        guard !utf8Data.isEmpty, utf8Data.count <= maxUTF8Bytes else {
+            return nil
+        }
+        let base64 = utf8Data.base64EncodedString()
+        let crc = crc16CCITT(Data(base64.utf8))
+        let crcHex = String(format: "%04X", crc)
+        return "\(offlineClipboardFramePrefix):\(base64):\(crcHex)"
+    }
+
+    /// Decodes a `BTS1:<Base64>:<CRC16>` frame after strictly verifying the `BTS1:` prefix
+    /// and CRC-16/CCITT checksum prior to Base64 and UTF-8 decoding.
+    public static func decodeOfflineClipboardFrame(_ frame: String) -> String? {
+        guard frame.hasPrefix("\(offlineClipboardFramePrefix):") else {
+            return nil
+        }
+        let parts = frame.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == Substring(offlineClipboardFramePrefix) else {
+            return nil
+        }
+
+        let base64Part = String(parts[1])
+        let crcHexPart = String(parts[2])
+        guard !base64Part.isEmpty,
+              crcHexPart.count == 4,
+              crcHexPart.unicodeScalars.allSatisfy({ scalar in
+                  (scalar.value >= 0x30 && scalar.value <= 0x39)
+                      || (scalar.value >= 0x41 && scalar.value <= 0x46)
+                      || (scalar.value >= 0x61 && scalar.value <= 0x66)
+              }),
+              let expectedCRC = UInt16(crcHexPart, radix: 16) else {
+            return nil
+        }
+
+        // Validate CRC16 BEFORE Base64 and UTF-8 decoding to reject any tampered or truncated payload.
+        let computedCRC = crc16CCITT(Data(base64Part.utf8))
+        guard computedCRC == expectedCRC else {
+            return nil
+        }
+
+        guard let decodedData = Data(base64Encoded: base64Part),
+              !decodedData.isEmpty,
+              let decodedText = String(data: decodedData, encoding: .utf8) else {
+            return nil
+        }
+        return decodedText
+    }
+
+    // MARK: - 5. US-ANSI ASCII -> BLE HID Keystroke Encoder
+
+    /// Maps every printable US-ANSI ASCII character (`0x20`...`0x7E`), plus `\n`/`\r\n`/`\r`
+    /// (macKeyCode `0x24` -> USB HID Return `0x28`) and `\t` (macKeyCode `0x30` -> USB HID Tab `0x2B`),
     /// to `(macKeyCode: UInt16, modifiers: HIDModifiers)` matching `KeyCodeMap`.
     public static func hidKeystrokesForASCII(_ text: String) -> [(macKeyCode: UInt16, modifiers: HIDModifiers)] {
         var result: [(macKeyCode: UInt16, modifiers: HIDModifiers)] = []

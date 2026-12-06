@@ -5,23 +5,45 @@ import BTScreenCore
 
 public enum LANWireProtocolConstants {
     public static let protocolVersion: UInt8 = 0x01
+    public static let protocolMinorVersion: UInt8 = 1
+    public static let defaultV11Capabilities: [String] = [
+        "ble_bulk_v1",
+        "ice_oob_v1",
+        "scc_upgrade_v1",
+        "file_resume_v1",
+        "lz4",
+        "lzfse"
+    ]
     public static let defaultPort: UInt16 = 58221
     public static let bonjourServiceType: String = "_btscreen._tcp"
     public static let maxRecordLength: Int = 16_777_216 // 16 MiB
-    public static let chunkFlagFinal: UInt8 = 0x01
+
+    // Chunk flags (0x32 ClipboardChunk & 0x35 FileChunk)
+    public static let chunkFlagFinal: UInt8           = 0x01
+    public static let chunkFlagCompressedLZ4: UInt8   = 0x02
+    public static let chunkFlagCompressedLZFSE: UInt8 = 0x04
+    public static let chunkFlagResumeSync: UInt8      = 0x08
+
+    // FileAck status codes (0x36)
+    public static let fileAckStatusOK: UInt8               = 0x00
+    public static let fileAckStatusRejected: UInt8         = 0x01
+    public static let fileAckStatusChecksumMismatch: UInt8 = 0x02
+    public static let fileAckStatusResumeAccepted: UInt8   = 0x03
 
     // Handshake frame types (0x01..0x03)
     public static let frameClientHello: UInt8 = 0x01
     public static let frameServerHello: UInt8 = 0x02
     public static let frameClientAuth: UInt8 = 0x03
 
-    // Control & topology frame types (0x10..0x15)
+    // Control & topology frame types (0x10..0x17)
     public static let frameDeviceInfo: UInt8 = 0x10
     public static let frameHeartbeatPing: UInt8 = 0x11
     public static let frameHeartbeatPong: UInt8 = 0x12
     public static let frameEnterEdge: UInt8 = 0x13
     public static let frameReturnEdge: UInt8 = 0x14
     public static let frameReleaseAll: UInt8 = 0x15
+    public static let frameEndpointCandidates: UInt8 = 0x16
+    public static let frameChannelUpgrade: UInt8 = 0x17
 
     // High-frequency HID data plane frame types (0x20..0x23)
     public static let frameKeyboardReport: UInt8 = 0x20
@@ -315,7 +337,7 @@ public struct LANClientAuth: Equatable, Sendable {
     }
 }
 
-// MARK: - JSON Payloads (0x10, 0x30, 0x31, 0x34)
+// MARK: - JSON Payloads (0x10, 0x16, 0x17, 0x30, 0x31, 0x34)
 
 public struct LANDeviceInfoPayload: Codable, Equatable, Sendable {
     public var deviceID: String
@@ -323,6 +345,10 @@ public struct LANDeviceInfoPayload: Codable, Equatable, Sendable {
     public var os: String
     public var protocolVersion: UInt8
     public var displays: [RemoteDisplayDescriptor]
+    /// Wire Protocol v1.1 optional minor version (`nil` on legacy v1.0 peers).
+    public var protocolMinor: UInt8?
+    /// Wire Protocol v1.1 optional negotiated capability tags (`nil` on legacy v1.0 peers).
+    public var capabilities: [String]?
 
     public enum CodingKeys: String, CodingKey {
         case deviceID = "device_id"
@@ -330,6 +356,8 @@ public struct LANDeviceInfoPayload: Codable, Equatable, Sendable {
         case os
         case protocolVersion = "protocol_version"
         case displays
+        case protocolMinor = "protocol_minor"
+        case capabilities
     }
 
     public init(
@@ -337,13 +365,333 @@ public struct LANDeviceInfoPayload: Codable, Equatable, Sendable {
         name: String,
         os: String,
         protocolVersion: UInt8 = LANWireProtocolConstants.protocolVersion,
-        displays: [RemoteDisplayDescriptor] = []
+        displays: [RemoteDisplayDescriptor] = [],
+        protocolMinor: UInt8? = LANWireProtocolConstants.protocolMinorVersion,
+        capabilities: [String]? = LANWireProtocolConstants.defaultV11Capabilities
     ) {
         self.deviceID = deviceID
         self.name = name
         self.os = os
         self.protocolVersion = protocolVersion
         self.displays = displays
+        self.protocolMinor = protocolMinor
+        self.capabilities = capabilities
+    }
+
+    /// Effective minor protocol version (`0` for legacy v1.0 peers omitting `protocol_minor`).
+    public var effectiveProtocolMinor: UInt8 {
+        protocolMinor ?? 0
+    }
+
+    /// Returns `true` when the peer advertised `capability` in `capabilities`.
+    public func supportsCapability(_ capability: String) -> Bool {
+        capabilities?.contains(capability) ?? false
+    }
+}
+
+/// Active Wi-Fi STA radio metadata included inside `0x16 EndpointCandidates` for SCC channel auditing (§5.1).
+public struct LANWiFiSTAInfo: Codable, Equatable, Sendable {
+    public var connected: Bool
+    public var band: String?
+    public var channel: Int?
+    public var bandwidthMHz: Int?
+    public var supportsSCCGO: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case connected
+        case band
+        case channel
+        case bandwidthMHz = "bandwidth_mhz"
+        case supportsSCCGO = "supports_scc_go"
+    }
+
+    public init(
+        connected: Bool,
+        band: String? = nil,
+        channel: Int? = nil,
+        bandwidthMHz: Int? = nil,
+        supportsSCCGO: Bool = false
+    ) {
+        self.connected = connected
+        self.band = band
+        self.channel = channel
+        self.bandwidthMHz = bandwidthMHz
+        self.supportsSCCGO = supportsSCCGO
+    }
+}
+
+/// One prioritized direct-connect interface candidate carried inside `0x16 EndpointCandidates` (§5.1).
+public struct LANDirectCandidate: Codable, Equatable, Sendable {
+    public var id: String
+    public var kind: String
+    public var ip: String
+    public var port: UInt16
+    public var transport: String
+    public var scopeHint: String?
+    public var priority: Int
+    public var mtu: Int?
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case ip
+        case port
+        case transport
+        case scopeHint = "scope_hint"
+        case priority
+        case mtu
+    }
+
+    public init(
+        id: String,
+        kind: String,
+        ip: String,
+        port: UInt16,
+        transport: String = "tcp",
+        scopeHint: String? = nil,
+        priority: Int,
+        mtu: Int? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.ip = ip
+        self.port = port
+        self.transport = transport
+        self.scopeHint = scopeHint
+        self.priority = priority
+        self.mtu = mtu
+    }
+}
+
+/// Out-of-band direct-connect candidate advertisement (`0x16 EndpointCandidates`, UTF-8 JSON per §5.1).
+public struct LANEndpointCandidatesPayload: Codable, Equatable, Sendable {
+    public var generationID: UInt64
+    public var ttlMS: UInt32
+    public var wifiSTA: LANWiFiSTAInfo?
+    public var candidates: [LANDirectCandidate]
+    public var ltkFingerprintSHA256Prefix: String?
+    public var oobBootstrapTokenB64: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case generationID = "generation_id"
+        case ttlMS = "ttl_ms"
+        case wifiSTA = "wifi_sta"
+        case candidates
+        case ltkFingerprintSHA256Prefix = "ltk_fingerprint_sha256_prefix"
+        case oobBootstrapTokenB64 = "oob_bootstrap_token_b64"
+    }
+
+    public init(
+        generationID: UInt64,
+        ttlMS: UInt32 = 15_000,
+        wifiSTA: LANWiFiSTAInfo? = nil,
+        candidates: [LANDirectCandidate],
+        ltkFingerprintSHA256Prefix: String? = nil,
+        oobBootstrapTokenB64: String? = nil
+    ) {
+        self.generationID = generationID
+        self.ttlMS = ttlMS
+        self.wifiSTA = wifiSTA
+        self.candidates = candidates
+        self.ltkFingerprintSHA256Prefix = ltkFingerprintSHA256Prefix
+        self.oobBootstrapTokenB64 = oobBootstrapTokenB64
+    }
+
+    /// Candidates sorted deterministically by descending `priority`, then ascending `id`.
+    public var sortedCandidates: [LANDirectCandidate] {
+        candidates.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority > rhs.priority
+            }
+            return lhs.id < rhs.id
+        }
+    }
+}
+
+/// Action code for `0x17 ChannelUpgrade` (§5.1).
+public enum LANChannelUpgradeAction: UInt8, Codable, Equatable, Sendable {
+    case req      = 0x01
+    case ack      = 0x02
+    case ready    = 0x03
+    case teardown = 0x04
+}
+
+/// JSON body for `0x17 ChannelUpgrade` with `action == .req` (`0x01`).
+public struct LANChannelUpgradeReqBody: Codable, Equatable, Sendable {
+    public var targetTier: String
+    public var transferID: String
+    public var payloadBytes: UInt64
+    public var localSTAChannel: Int?
+    public var localSTABand: String?
+    public var canJoinWithoutDrop: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case targetTier = "target_tier"
+        case transferID = "transfer_id"
+        case payloadBytes = "payload_bytes"
+        case localSTAChannel = "local_sta_channel"
+        case localSTABand = "local_sta_band"
+        case canJoinWithoutDrop = "can_join_without_drop"
+    }
+
+    public init(
+        targetTier: String,
+        transferID: String,
+        payloadBytes: UInt64,
+        localSTAChannel: Int? = nil,
+        localSTABand: String? = nil,
+        canJoinWithoutDrop: Bool
+    ) {
+        self.targetTier = targetTier
+        self.transferID = transferID
+        self.payloadBytes = payloadBytes
+        self.localSTAChannel = localSTAChannel
+        self.localSTABand = localSTABand
+        self.canJoinWithoutDrop = canJoinWithoutDrop
+    }
+}
+
+/// JSON body for `0x17 ChannelUpgrade` with `action == .ack` (`0x02`).
+public struct LANChannelUpgradeAckBody: Codable, Equatable, Sendable {
+    public var status: String
+    public var operatingChannel: Int?
+    public var sccLocked: Bool?
+    public var ephemeralSSID: String?
+    public var ephemeralPSK: String?
+    public var linkLocalIPv6: String?
+    public var apipaIPv4: String?
+    public var port: UInt16?
+    public var idleTeardownSec: Int?
+
+    public enum CodingKeys: String, CodingKey {
+        case status
+        case operatingChannel = "operating_channel"
+        case sccLocked = "scc_locked"
+        case ephemeralSSID = "ephemeral_ssid"
+        case ephemeralPSK = "ephemeral_psk"
+        case linkLocalIPv6 = "link_local_ipv6"
+        case apipaIPv4 = "apipa_ipv4"
+        case port
+        case idleTeardownSec = "idle_teardown_sec"
+    }
+
+    public init(
+        status: String,
+        operatingChannel: Int? = nil,
+        sccLocked: Bool? = nil,
+        ephemeralSSID: String? = nil,
+        ephemeralPSK: String? = nil,
+        linkLocalIPv6: String? = nil,
+        apipaIPv4: String? = nil,
+        port: UInt16? = nil,
+        idleTeardownSec: Int? = nil
+    ) {
+        self.status = status
+        self.operatingChannel = operatingChannel
+        self.sccLocked = sccLocked
+        self.ephemeralSSID = ephemeralSSID
+        self.ephemeralPSK = ephemeralPSK
+        self.linkLocalIPv6 = linkLocalIPv6
+        self.apipaIPv4 = apipaIPv4
+        self.port = port
+        self.idleTeardownSec = idleTeardownSec
+    }
+}
+
+/// Binary+JSON frame for `0x17 ChannelUpgrade` (§5.1):
+/// `[1B FrameType=0x17][1B action][16B upgradeUUID (RFC4122 BE)][0..N bytes UTF-8 JSON]`.
+public struct LANChannelUpgradeFrame: Equatable, Sendable {
+    public static let minimumFrameLength: Int = 18
+
+    public var action: LANChannelUpgradeAction
+    public var upgradeUUID: UUID
+    public var bodyJSON: Data
+
+    public init(action: LANChannelUpgradeAction, upgradeUUID: UUID, bodyJSON: Data = Data()) {
+        self.action = action
+        self.upgradeUUID = upgradeUUID
+        self.bodyJSON = bodyJSON
+    }
+
+    public init(req body: LANChannelUpgradeReqBody, upgradeUUID: UUID = UUID()) throws {
+        self.action = .req
+        self.upgradeUUID = upgradeUUID
+        self.bodyJSON = try Self.encodeDeterministicJSON(body)
+    }
+
+    public init(ack body: LANChannelUpgradeAckBody, upgradeUUID: UUID) throws {
+        self.action = .ack
+        self.upgradeUUID = upgradeUUID
+        self.bodyJSON = try Self.encodeDeterministicJSON(body)
+    }
+
+    public func decodeReqBody() throws -> LANChannelUpgradeReqBody {
+        guard action == .req else {
+            throw LANWireError.invalidPayload(
+                "Expected ChannelUpgrade action .req (0x01), got 0x\(String(format: "%02X", action.rawValue))"
+            )
+        }
+        return try Self.decodeJSONBody(LANChannelUpgradeReqBody.self, from: bodyJSON)
+    }
+
+    public func decodeAckBody() throws -> LANChannelUpgradeAckBody {
+        guard action == .ack else {
+            throw LANWireError.invalidPayload(
+                "Expected ChannelUpgrade action .ack (0x02), got 0x\(String(format: "%02X", action.rawValue))"
+            )
+        }
+        return try Self.decodeJSONBody(LANChannelUpgradeAckBody.self, from: bodyJSON)
+    }
+
+    public func encode() throws -> Data {
+        if !bodyJSON.isEmpty, String(data: bodyJSON, encoding: .utf8) == nil {
+            throw LANWireError.invalidPayload("ChannelUpgrade bodyJSON must be valid UTF-8")
+        }
+        var out = Data(capacity: Self.minimumFrameLength + bodyJSON.count)
+        out.append(LANWireProtocolConstants.frameChannelUpgrade)
+        out.append(action.rawValue)
+        out.append(upgradeUUID.rawBytes16)
+        out.append(bodyJSON)
+        return out
+    }
+
+    public static func decode(_ data: Data) throws -> LANChannelUpgradeFrame {
+        guard data.count >= Self.minimumFrameLength else {
+            throw LANWireError.invalidPayloadLength(expected: Self.minimumFrameLength, actual: data.count)
+        }
+        let s = data.startIndex
+        guard data[s] == LANWireProtocolConstants.frameChannelUpgrade else {
+            throw LANWireError.unknownFrameType(data[s])
+        }
+        guard let action = LANChannelUpgradeAction(rawValue: data[s + 1]) else {
+            throw LANWireError.invalidPayload("unknown ChannelUpgradeAction 0x\(String(format: "%02X", data[s + 1]))")
+        }
+        guard let uuid = UUID(rawBytes16: Data(data[(s + 2)..<(s + 18)])) else {
+            throw LANWireError.invalidPayload("invalid ChannelUpgrade upgrade_uuid bytes")
+        }
+        let body = Data(data[(s + 18)..<data.endIndex])
+        if !body.isEmpty, String(data: body, encoding: .utf8) == nil {
+            throw LANWireError.invalidPayload("ChannelUpgrade body is not valid UTF-8")
+        }
+        return LANChannelUpgradeFrame(action: action, upgradeUUID: uuid, bodyJSON: body)
+    }
+
+    private static func encodeDeterministicJSON<T: Encodable>(_ value: T) throws -> Data {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            return try encoder.encode(value)
+        } catch {
+            throw LANWireError.jsonCodingFailed(error.localizedDescription)
+        }
+    }
+
+    private static func decodeJSONBody<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw LANWireError.jsonCodingFailed(error.localizedDescription)
+        }
     }
 }
 
@@ -352,37 +700,47 @@ public struct LANClipboardTicketPayload: Codable, Equatable, Sendable {
     public var mimeTypes: [String]
     public var byteLength: UInt64
     public var inlineUTF8: String?
+    /// Wire Protocol v1.1 optional pre-compression payload length.
+    public var originalByteLength: UInt64?
+    /// Wire Protocol v1.1 optional compression tag (`"none"`, `"webp"`, `"jpeg"`, `"lz4"`, `"lzfse"`).
+    public var compression: String?
 
     public enum CodingKeys: String, CodingKey {
         case ticketID = "ticket_id"
         case mimeTypes = "mime_types"
         case byteLength = "byte_length"
         case inlineUTF8 = "inline_utf8"
+        case originalByteLength = "original_byte_length"
+        case compression
     }
 
     public init(
         ticketID: String,
         mimeTypes: [String],
         byteLength: UInt64,
-        inlineUTF8: String? = nil
+        inlineUTF8: String? = nil,
+        originalByteLength: UInt64? = nil,
+        compression: String? = nil
     ) {
         self.ticketID = ticketID
         self.mimeTypes = mimeTypes
         self.byteLength = byteLength
         self.inlineUTF8 = inlineUTF8
+        self.originalByteLength = originalByteLength
+        self.compression = compression
     }
 }
 
 public struct LANClipboardPullRequestPayload: Codable, Equatable, Sendable {
     public var ticketID: String
-    public var preferredMime: String
+    public var preferredMime: String?
 
     public enum CodingKeys: String, CodingKey {
         case ticketID = "ticket_id"
         case preferredMime = "preferred_mime"
     }
 
-    public init(ticketID: String, preferredMime: String) {
+    public init(ticketID: String, preferredMime: String? = nil) {
         self.ticketID = ticketID
         self.preferredMime = preferredMime
     }
@@ -393,24 +751,44 @@ public struct LANFileOfferPayload: Codable, Equatable, Sendable {
     public var filename: String
     public var totalBytes: UInt64
     public var sha256Hex: String
+    /// Wire Protocol v1.1 optional starting byte offset for resumable transfers.
+    public var resumeOffset: UInt64?
+    /// Wire Protocol v1.1 optional sender chunk size in bytes.
+    public var chunkSize: UInt32?
+    /// Wire Protocol v1.1 optional chunk compression algorithm (`"none"`, `"lz4"`, `"lzfse"`).
+    public var compression: String?
+    /// Wire Protocol v1.1 optional MIME content type hint.
+    public var contentMime: String?
 
     public enum CodingKeys: String, CodingKey {
         case transferID = "transfer_id"
         case filename
         case totalBytes = "total_bytes"
         case sha256Hex = "sha256_hex"
+        case resumeOffset = "resume_offset"
+        case chunkSize = "chunk_size"
+        case compression
+        case contentMime = "content_mime"
     }
 
     public init(
         transferID: String,
         filename: String,
         totalBytes: UInt64,
-        sha256Hex: String
+        sha256Hex: String,
+        resumeOffset: UInt64? = nil,
+        chunkSize: UInt32? = nil,
+        compression: String? = nil,
+        contentMime: String? = nil
     ) {
         self.transferID = transferID
         self.filename = filename
         self.totalBytes = totalBytes
         self.sha256Hex = sha256Hex
+        self.resumeOffset = resumeOffset
+        self.chunkSize = chunkSize
+        self.compression = compression
+        self.contentMime = contentMime
     }
 }
 
@@ -422,13 +800,15 @@ public enum LANWireFrame: Equatable, Sendable {
     case serverHello(LANServerHello)
     case clientAuth(LANClientAuth)
 
-    // 0x10..0x15 Control & Topology
+    // 0x10..0x17 Control & Topology
     case deviceInfo(LANDeviceInfoPayload)
     case heartbeatPing(timestampMS: UInt64)
     case heartbeatPong(timestampMS: UInt64)
     case enterEdge(edge: ScreenEdge, normalizedRatio: Float, displayIndex: UInt8)
     case returnEdge(edge: ScreenEdge, normalizedRatio: Float, displayIndex: UInt8)
     case releaseAll
+    case endpointCandidates(LANEndpointCandidatesPayload)
+    case channelUpgrade(LANChannelUpgradeFrame)
 
     // 0x20..0x23 High-Frequency HID Data Plane
     case keyboard(KeyboardReport)
@@ -439,11 +819,11 @@ public enum LANWireFrame: Equatable, Sendable {
     // 0x30..0x36 Clipboard & File Transfer
     case clipboardTicket(LANClipboardTicketPayload)
     case clipboardPullRequest(LANClipboardPullRequestPayload)
-    case clipboardChunk(ticketID: UUID, seq: UInt32, isFinal: Bool, data: Data)
+    case clipboardChunk(ticketID: UUID, seq: UInt32, isFinal: Bool, data: Data, flags: UInt8 = 0)
     case clipboardAck(ticketID: UUID, status: UInt8)
     case fileOffer(LANFileOfferPayload)
-    case fileChunk(transferID: UUID, seq: UInt32, isFinal: Bool, data: Data)
-    case fileAck(transferID: UUID, status: UInt8)
+    case fileChunk(transferID: UUID, seq: UInt32, isFinal: Bool, data: Data, flags: UInt8 = 0)
+    case fileAck(transferID: UUID, status: UInt8, confirmedOffset: UInt64? = nil, partialSHA256: Data? = nil)
 
     public var frameType: UInt8 {
         switch self {
@@ -456,6 +836,8 @@ public enum LANWireFrame: Equatable, Sendable {
         case .enterEdge:            return LANWireProtocolConstants.frameEnterEdge
         case .returnEdge:           return LANWireProtocolConstants.frameReturnEdge
         case .releaseAll:           return LANWireProtocolConstants.frameReleaseAll
+        case .endpointCandidates:   return LANWireProtocolConstants.frameEndpointCandidates
+        case .channelUpgrade:       return LANWireProtocolConstants.frameChannelUpgrade
         case .keyboard:             return LANWireProtocolConstants.frameKeyboardReport
         case .pointer:              return LANWireProtocolConstants.framePointerReport
         case .pointerHighRes:       return LANWireProtocolConstants.framePointerHighRes
@@ -468,6 +850,35 @@ public enum LANWireFrame: Equatable, Sendable {
         case .fileChunk:            return LANWireProtocolConstants.frameFileChunk
         case .fileAck:              return LANWireProtocolConstants.frameFileAck
         }
+    }
+
+    /// Resolves the v1.1 chunk compression algorithm from `flags` (`0x02=LZ4`, `0x04=LZFSE`).
+    public static func chunkCompressionAlgorithm(fromFlags flags: UInt8) -> ChunkCompressionAlgorithm {
+        if (flags & LANWireProtocolConstants.chunkFlagCompressedLZ4) != 0 {
+            return .lz4
+        }
+        if (flags & LANWireProtocolConstants.chunkFlagCompressedLZFSE) != 0 {
+            return .lzfse
+        }
+        return .none
+    }
+
+    /// Prepends the 8-byte big-endian `byte_offset` prefix used with `CHUNK_FLAG_RESUME_SYNC` (§5.2.3).
+    public static func encodeResumeSyncPayload(byteOffset: UInt64, chunkPayload: Data) -> Data {
+        var out = Data(capacity: 8 + chunkPayload.count)
+        appendUInt64BE(byteOffset, to: &out)
+        out.append(chunkPayload)
+        return out
+    }
+
+    /// Extracts the 8-byte big-endian `byte_offset` prefix from a `CHUNK_FLAG_RESUME_SYNC` chunk body (§5.2.3).
+    public static func decodeResumeSyncPayload(_ data: Data) throws -> (byteOffset: UInt64, chunkPayload: Data) {
+        guard data.count >= 8 else {
+            throw LANWireError.invalidPayloadLength(expected: 8, actual: data.count)
+        }
+        let offset = readUInt64BE(data, at: 0)
+        let bodyStart = data.index(data.startIndex, offsetBy: 8)
+        return (byteOffset: offset, chunkPayload: Data(data[bodyStart..<data.endIndex]))
     }
 
     /// Serializes this frame into `[FrameType (1B) || Payload]` per `protocol/wire_v1.md`.
@@ -508,6 +919,10 @@ public enum LANWireFrame: Equatable, Sendable {
             )
         case .releaseAll:
             return Data([LANWireProtocolConstants.frameReleaseAll])
+        case .endpointCandidates(let payload):
+            return try Self.encodeJSONFrame(type: LANWireProtocolConstants.frameEndpointCandidates, payload)
+        case .channelUpgrade(let upgrade):
+            return try upgrade.encode()
 
         case .keyboard(let report):
             var out = Data(capacity: 9)
@@ -539,28 +954,35 @@ public enum LANWireFrame: Equatable, Sendable {
             return try Self.encodeJSONFrame(type: LANWireProtocolConstants.frameClipboardTicket, payload)
         case .clipboardPullRequest(let payload):
             return try Self.encodeJSONFrame(type: LANWireProtocolConstants.frameClipboardPullRequest, payload)
-        case .clipboardChunk(let ticketID, let seq, let isFinal, let payload):
+        case .clipboardChunk(let ticketID, let seq, let isFinal, let payload, let flags):
             return Self.encodeChunkFrame(
                 type: LANWireProtocolConstants.frameClipboardChunk,
                 id: ticketID,
                 seq: seq,
                 isFinal: isFinal,
+                extraFlags: flags,
                 data: payload
             )
         case .clipboardAck(let ticketID, let status):
             return Self.encodeAckFrame(type: LANWireProtocolConstants.frameClipboardAck, id: ticketID, status: status)
         case .fileOffer(let payload):
             return try Self.encodeJSONFrame(type: LANWireProtocolConstants.frameFileOffer, payload)
-        case .fileChunk(let transferID, let seq, let isFinal, let payload):
+        case .fileChunk(let transferID, let seq, let isFinal, let payload, let flags):
             return Self.encodeChunkFrame(
                 type: LANWireProtocolConstants.frameFileChunk,
                 id: transferID,
                 seq: seq,
                 isFinal: isFinal,
+                extraFlags: flags,
                 data: payload
             )
-        case .fileAck(let transferID, let status):
-            return Self.encodeAckFrame(type: LANWireProtocolConstants.frameFileAck, id: transferID, status: status)
+        case .fileAck(let transferID, let status, let confirmedOffset, let partialSHA256):
+            return try Self.encodeFileAckFrame(
+                transferID: transferID,
+                status: status,
+                confirmedOffset: confirmedOffset,
+                partialSHA256: partialSHA256
+            )
         }
     }
 
@@ -603,6 +1025,10 @@ public enum LANWireFrame: Equatable, Sendable {
                 throw LANWireError.invalidPayloadLength(expected: 1, actual: data.count)
             }
             return .releaseAll
+        case LANWireProtocolConstants.frameEndpointCandidates:
+            return .endpointCandidates(try decodeJSON(LANEndpointCandidatesPayload.self, from: payload))
+        case LANWireProtocolConstants.frameChannelUpgrade:
+            return .channelUpgrade(try LANChannelUpgradeFrame.decode(data))
 
         case LANWireProtocolConstants.frameKeyboardReport:
             guard payload.count == 8 else {
@@ -657,8 +1083,8 @@ public enum LANWireFrame: Equatable, Sendable {
         case LANWireProtocolConstants.frameClipboardPullRequest:
             return .clipboardPullRequest(try decodeJSON(LANClipboardPullRequestPayload.self, from: payload))
         case LANWireProtocolConstants.frameClipboardChunk:
-            let (id, seq, isFinal, body) = try decodeChunkPayload(data)
-            return .clipboardChunk(ticketID: id, seq: seq, isFinal: isFinal, data: body)
+            let (id, seq, isFinal, extraFlags, body) = try decodeChunkPayload(data)
+            return .clipboardChunk(ticketID: id, seq: seq, isFinal: isFinal, data: body, flags: extraFlags)
         case LANWireProtocolConstants.frameClipboardAck:
             let (id, status) = try decodeAckPayload(data)
             return .clipboardAck(ticketID: id, status: status)
@@ -666,11 +1092,16 @@ public enum LANWireFrame: Equatable, Sendable {
         case LANWireProtocolConstants.frameFileOffer:
             return .fileOffer(try decodeJSON(LANFileOfferPayload.self, from: payload))
         case LANWireProtocolConstants.frameFileChunk:
-            let (id, seq, isFinal, body) = try decodeChunkPayload(data)
-            return .fileChunk(transferID: id, seq: seq, isFinal: isFinal, data: body)
+            let (id, seq, isFinal, extraFlags, body) = try decodeChunkPayload(data)
+            return .fileChunk(transferID: id, seq: seq, isFinal: isFinal, data: body, flags: extraFlags)
         case LANWireProtocolConstants.frameFileAck:
-            let (id, status) = try decodeAckPayload(data)
-            return .fileAck(transferID: id, status: status)
+            let (id, status, confirmedOffset, partialSHA256) = try decodeFileAckPayload(data)
+            return .fileAck(
+                transferID: id,
+                status: status,
+                confirmedOffset: confirmedOffset,
+                partialSHA256: partialSHA256
+            )
 
         default:
             throw LANWireError.unknownFrameType(first)
@@ -681,7 +1112,9 @@ public enum LANWireFrame: Equatable, Sendable {
 
     private static func encodeJSONFrame<T: Encodable>(type: UInt8, _ value: T) throws -> Data {
         do {
-            let json = try JSONEncoder().encode(value)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let json = try encoder.encode(value)
             var out = Data(capacity: 1 + json.count)
             out.append(type)
             out.append(json)
@@ -724,17 +1157,25 @@ public enum LANWireFrame: Equatable, Sendable {
         return (edge, ratio, displayIndex)
     }
 
-    private static func encodeChunkFrame(type: UInt8, id: UUID, seq: UInt32, isFinal: Bool, data: Data) -> Data {
+    private static func encodeChunkFrame(
+        type: UInt8,
+        id: UUID,
+        seq: UInt32,
+        isFinal: Bool,
+        extraFlags: UInt8,
+        data: Data
+    ) -> Data {
         var out = Data(capacity: 22 + data.count)
         out.append(type)
         out.append(id.rawBytes16)
         appendUInt32BE(seq, to: &out)
-        out.append(isFinal ? LANWireProtocolConstants.chunkFlagFinal : 0x00)
+        let wireFlags = (isFinal ? LANWireProtocolConstants.chunkFlagFinal : 0x00) | extraFlags
+        out.append(wireFlags)
         out.append(data)
         return out
     }
 
-    private static func decodeChunkPayload(_ data: Data) throws -> (UUID, UInt32, Bool, Data) {
+    private static func decodeChunkPayload(_ data: Data) throws -> (UUID, UInt32, Bool, UInt8, Data) {
         guard data.count >= 22 else {
             throw LANWireError.invalidPayloadLength(expected: 22, actual: data.count)
         }
@@ -743,9 +1184,11 @@ public enum LANWireFrame: Equatable, Sendable {
             throw LANWireError.invalidPayload("invalid chunk UUID bytes")
         }
         let seq = readUInt32BE(data, at: 17)
-        let isFinal = (data[s + 21] & LANWireProtocolConstants.chunkFlagFinal) != 0
+        let rawFlags = data[s + 21]
+        let isFinal = (rawFlags & LANWireProtocolConstants.chunkFlagFinal) != 0
+        let extraFlags = rawFlags & ~LANWireProtocolConstants.chunkFlagFinal
         let body = Data(data[(s + 22)..<data.endIndex])
-        return (id, seq, isFinal, body)
+        return (id, seq, isFinal, extraFlags, body)
     }
 
     private static func encodeAckFrame(type: UInt8, id: UUID, status: UInt8) -> Data {
@@ -765,6 +1208,65 @@ public enum LANWireFrame: Equatable, Sendable {
             throw LANWireError.invalidPayload("invalid ack UUID bytes")
         }
         return (id, data[s + 17])
+    }
+
+    private static func encodeFileAckFrame(
+        transferID: UUID,
+        status: UInt8,
+        confirmedOffset: UInt64?,
+        partialSHA256: Data?
+    ) throws -> Data {
+        if status == LANWireProtocolConstants.fileAckStatusResumeAccepted {
+            guard let offset = confirmedOffset, let sha = partialSHA256 else {
+                throw LANWireError.invalidPayload("FileAck status 0x03 requires confirmedOffset and partialSHA256")
+            }
+            guard sha.count == 32 else {
+                throw LANWireError.invalidPayload("FileAck partialSHA256 must be 32 bytes, got \(sha.count)")
+            }
+            var out = Data(capacity: 58)
+            out.append(LANWireProtocolConstants.frameFileAck)
+            out.append(transferID.rawBytes16)
+            out.append(status)
+            appendUInt64BE(offset, to: &out)
+            out.append(sha)
+            return out
+        }
+
+        if confirmedOffset != nil || partialSHA256 != nil {
+            throw LANWireError.invalidPayload("confirmedOffset/partialSHA256 are only valid for FileAck status 0x03")
+        }
+        return encodeAckFrame(type: LANWireProtocolConstants.frameFileAck, id: transferID, status: status)
+    }
+
+    private static func decodeFileAckPayload(_ data: Data) throws -> (UUID, UInt8, UInt64?, Data?) {
+        let s = data.startIndex
+        if data.count == 18 {
+            guard let id = UUID(rawBytes16: Data(data[(s + 1)..<(s + 17)])) else {
+                throw LANWireError.invalidPayload("invalid FileAck UUID bytes")
+            }
+            let status = data[s + 17]
+            guard status != LANWireProtocolConstants.fileAckStatusResumeAccepted else {
+                throw LANWireError.invalidPayloadLength(expected: 58, actual: data.count)
+            }
+            return (id, status, nil, nil)
+        }
+
+        if data.count == 58 {
+            guard let id = UUID(rawBytes16: Data(data[(s + 1)..<(s + 17)])) else {
+                throw LANWireError.invalidPayload("invalid FileAck UUID bytes")
+            }
+            let status = data[s + 17]
+            guard status == LANWireProtocolConstants.fileAckStatusResumeAccepted else {
+                throw LANWireError.invalidPayload(
+                    "58-byte FileAck requires status 0x03, got 0x\(String(format: "%02X", status))"
+                )
+            }
+            let offset = readUInt64BE(data, at: 18)
+            let sha = Data(data[(s + 26)..<(s + 58)])
+            return (id, status, offset, sha)
+        }
+
+        throw LANWireError.invalidPayloadLength(expected: 18, actual: data.count)
     }
 
     private static func appendInt16BE(_ value: Int16, to out: inout Data) {

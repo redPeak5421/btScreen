@@ -875,27 +875,16 @@ public struct DisplayCanvasView: View {
         let isWindows = activePlacement.targetOS == .windows
 
         return HStack(spacing: 5) {
-            Text(item.alias)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.92))
-                .lineLimit(1)
-                .frame(maxWidth: 96)
+            MaxWidthHuggingLayout(maxWidth: 132) {
+                Text(item.alias)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .lineLimit(1)
+            }
 
             Rectangle()
                 .fill(Color.white.opacity(0.16))
                 .frame(width: 1, height: 12)
-
-            // [iOS / Win] OS pill toggle for manual switching (especially useful for BLE-paired Windows PCs)
-            HStack(spacing: 1.5) {
-                osSegmentButton(label: "iOS", targetOS: .ios, item: item, isSelected: !isWindows)
-                osSegmentButton(label: "Win", targetOS: .windows, item: item, isSelected: isWindows)
-            }
-            .padding(1.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.08))
-            )
-            .help("手动切换设备系统（iOS / Windows 快捷键与屏幕尺寸）")
 
             if isWindows {
                 // Windows display form-factor selector: [14" / 16" / 24" / 27"]
@@ -1004,30 +993,6 @@ public struct DisplayCanvasView: View {
             Capsule(style: .continuous)
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
         }
-    }
-
-    private func osSegmentButton(
-        label: String,
-        targetOS: TargetOperatingSystem,
-        item: CanvasDeviceItem,
-        isSelected: Bool
-    ) -> some View {
-        Button {
-            applyTargetOS(targetOS, to: item)
-        } label: {
-            Text(label)
-                .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .rounded))
-                .foregroundStyle(isSelected ? .white : Color.white.opacity(0.65))
-                .padding(.horizontal, 5.5)
-                .frame(height: 16)
-                .background {
-                    if isSelected {
-                        Capsule(style: .continuous)
-                            .fill(targetOS == .windows ? BTScreenTheme.brandCyan : BTScreenTheme.brandSapphire)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
     }
 
     private func applyTargetOS(_ targetOS: TargetOperatingSystem, to item: CanvasDeviceItem) {
@@ -1452,5 +1417,25 @@ public struct DisplayCanvasView: View {
         }
 
         return seams
+    }
+}
+
+private struct MaxWidthHuggingLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let limit = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        let measured = subview.sizeThatFits(ProposedViewSize(width: limit, height: proposal.height))
+        return CGSize(width: min(measured.width, limit), height: measured.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
     }
 }
