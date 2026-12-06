@@ -16,8 +16,8 @@ SHORTCUTS_BUILD_DIR="$BUILD_DIR/Shortcuts"
 STUB_NAME="BTScreenDeviceStub"
 BUNDLE_ID="com.btscreen.app"
 STUB_BUNDLE_ID="com.btscreen.devicestub.helper"
-APP_VERSION="${APP_VERSION:-1.4.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-9}"
+APP_VERSION="${APP_VERSION:-1.4.0-rc.3}"
+BUILD_NUMBER="${BUILD_NUMBER:-10}"
 GITHUB_REPO="${GITHUB_REPO:-redPeak5421/btScreen}"
 UNIVERSAL_BUILD="${UNIVERSAL_BUILD:-0}"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
@@ -132,6 +132,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>NSBonjourServices</key>
     <array>
         <string>_btscreen._tcp</string>
+        <string>_btscreen-http._tcp</string>
     </array>
     <key>NSHighResolutionCapable</key>
     <true/>
