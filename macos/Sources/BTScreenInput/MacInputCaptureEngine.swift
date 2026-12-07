@@ -170,14 +170,43 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
     }
 
-    /// Transparent borderless key window ensuring `btScreen` genuinely owns both WindowServer key focus
-    /// AND WindowServer cursor ownership while capturing, so `PushSymbolicHotKeyMode` suppresses
-    /// `⌘⇧3`/`⌘⇧4`/`⌘Space`/`⌘Tab` AND the Mac cursor stays 100% invisible and frozen.
-    private final class CaptureKeyFocusWindow: NSWindow {
+    /// Transparent borderless non-activating key panel ensuring `btScreen` can own WindowServer
+    /// keyboard focus AND cursor ownership while capturing WITHOUT activating `btScreen` or raising
+    /// its normal dashboard window above other apps on screen.
+    internal final class CaptureKeyFocusPanel: NSPanel {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
         override func keyDown(with event: NSEvent) {}
         override func performKeyEquivalent(with event: NSEvent) -> Bool { true }
+    }
+
+    /// Fixed-capacity ring buffer of recent `CGEventTimestamp` values already handled by the global
+    /// `CGEventTap`, preventing any possibility of duplicate keystrokes if an event also reaches
+    /// `NSEvent.addLocalMonitorForEvents`.
+    internal struct TapEventTimestampDeduplicator: Sendable {
+        private static let capacity = 16
+        private var ring: [UInt64] = Array(repeating: 0, count: capacity)
+        private var writeIndex: Int = 0
+
+        internal init() {}
+
+        internal mutating func record(_ timestamp: UInt64) {
+            guard timestamp != 0 else { return }
+            ring[writeIndex] = timestamp
+            writeIndex = (writeIndex + 1) % Self.capacity
+        }
+
+        internal func contains(_ timestamp: UInt64) -> Bool {
+            guard timestamp != 0 else { return false }
+            return ring.contains(timestamp)
+        }
+
+        internal mutating func reset() {
+            for idx in ring.indices {
+                ring[idx] = 0
+            }
+            writeIndex = 0
+        }
     }
 
     // MARK: - Constants
@@ -268,11 +297,14 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private var _tapThread: Thread?
     private var _tapExitSemaphore: DispatchSemaphore?
     private var _callbackBox: TapCallbackBox?
+    private var _tapCreatedWithAccessibility: Bool = false
+    private var _tapCreatedWithListenEvent: Bool = false
+    private var _tapKeyTimestampDeduplicator = TapEventTimestampDeduplicator()
 
     // Main-thread owned symbolic hotkey suppression, focus shield & local fallback
     private var _symbolicHotKeyToken: UnsafeMutableRawPointer?
     private var _localEventMonitor: Any?
-    private var _captureFocusWindow: CaptureKeyFocusWindow?
+    private var _captureFocusWindow: CaptureKeyFocusPanel?
     private var _previousFrontmostApp: NSRunningApplication?
     private var _wasMainWindowTopmostBeforeCapture: Bool = false
     private var _didStealActivationForFallback: Bool = false
@@ -388,14 +420,77 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
     }
 
+    /// Returns `true` only when the active `CGEventTap` was created while Accessibility was trusted
+    /// AND Accessibility remains trusted now. On macOS 15–27, `CGEvent.tapCreate` returns a non-nil
+    /// mouse-only `CFMachPort` even when Accessibility is denied, so `_eventTap != nil` alone is NOT
+    /// sufficient proof that background keyboard events will be delivered.
+    public var hasKeyboardCapableGlobalTap: Bool {
+        let tapTrustedAtCreation: Bool = stateLock.withLock {
+            guard let tap = _eventTap, CFMachPortIsValid(tap) else { return false }
+            return _tapCreatedWithAccessibility
+        }
+        return tapTrustedAtCreation && AXIsProcessTrusted()
+    }
+
+    internal static func shouldRecreateEventTap(
+        hasValidTap: Bool,
+        createdWithAX: Bool,
+        createdWithListen: Bool,
+        liveAX: Bool,
+        liveListen: Bool
+    ) -> Bool {
+        if !hasValidTap { return true }
+        if liveAX && !createdWithAX { return true }
+        if liveListen && !createdWithListen { return true }
+        return false
+    }
+
+    internal static func appKitScreenPoint(
+        fromCGPoint cgPoint: CGPoint,
+        primaryDisplayHeight: CGFloat = CGDisplayBounds(CGMainDisplayID()).height
+    ) -> NSPoint {
+        NSPoint(x: cgPoint.x, y: primaryDisplayHeight - cgPoint.y)
+    }
+
+    public func refreshMonitoringIfPermissionsUpgraded() {
+        let liveAX = AXIsProcessTrusted()
+        let liveListen = CGPreflightListenEventAccess()
+        let plan: (hotkey: HotkeyCombo, enableTripleEsc: Bool)? = stateLock.withLock {
+            guard _tapThread != Thread.current else { return nil }
+            let hasValidTap = _eventTap.map(CFMachPortIsValid) ?? false
+            guard Self.shouldRecreateEventTap(
+                hasValidTap: hasValidTap,
+                createdWithAX: _tapCreatedWithAccessibility,
+                createdWithListen: _tapCreatedWithListenEvent,
+                liveAX: liveAX,
+                liveListen: liveListen
+            ) else {
+                return nil
+            }
+            return (_hotkey, _enableTripleEsc)
+        }
+        if let plan {
+            try? startMonitoring(hotkey: plan.hotkey, enableTripleEsc: plan.enableTripleEsc)
+        }
+    }
+
     public func startMonitoring(hotkey: HotkeyCombo, enableTripleEsc: Bool) throws {
+        let liveAX = AXIsProcessTrusted()
+        let liveListen = CGPreflightListenEventAccess()
         var existingTapToReuse: CFMachPort?
 
         stateLock.withLock {
             _hotkey = hotkey
             _enableTripleEsc = enableTripleEsc
             _escTimestamps.removeAll()
-            if let tap = _eventTap, CFMachPortIsValid(tap) {
+            if let tap = _eventTap, CFMachPortIsValid(tap),
+               !Self.shouldRecreateEventTap(
+                    hasValidTap: true,
+                    createdWithAX: _tapCreatedWithAccessibility,
+                    createdWithListen: _tapCreatedWithListenEvent,
+                    liveAX: liveAX,
+                    liveListen: liveListen
+               ) {
                 existingTapToReuse = tap
             }
         }
@@ -405,7 +500,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return
         }
 
-        stopMonitoring()
+        teardownEventTapOnly()
 
         let startupSemaphore = DispatchSemaphore(value: 0)
         let exitSemaphore = DispatchSemaphore(value: 0)
@@ -416,9 +511,11 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             let retainedBox = box
             let userInfo = Unmanaged.passUnretained(retainedBox).toOpaque()
 
+            let axAtCreate = AXIsProcessTrusted()
+            let listenAtCreate = CGPreflightListenEventAccess()
             let tap = Self.createEventTap(userInfo: userInfo)
             guard let eventTap = tap else {
-                if !AXIsProcessTrusted() {
+                if !axAtCreate {
                     startupError = .accessibilityOrInputMonitoringDenied
                 } else {
                     startupError = .eventTapCreationFailed
@@ -448,6 +545,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                     engine._tapRunLoop = runLoop
                     engine._tapExitSemaphore = exitSemaphore
                     engine._callbackBox = retainedBox
+                    engine._tapCreatedWithAccessibility = axAtCreate
+                    engine._tapCreatedWithListenEvent = listenAtCreate
+                    engine._tapKeyTimestampDeduplicator.reset()
                 }
             } else {
                 CGEvent.tapEnable(tap: eventTap, enable: false)
@@ -483,6 +583,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                 _tapThread = nil
                 _tapExitSemaphore = nil
                 _callbackBox = nil
+                _tapCreatedWithAccessibility = false
+                _tapCreatedWithListenEvent = false
             }
             throw error
         }
@@ -490,7 +592,12 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
     public func stopMonitoring() {
         setCapturing(false, reason: nil)
+        teardownEventTapOnly()
+    }
 
+    /// Stops and invalidates only the background `CGEventTap` thread/Mach port without ending an
+    /// active capture session, so upgrading permissions never aborts capture mid-entry.
+    private func teardownEventTapOnly() {
         var tapToStop: CFMachPort?
         var sourceToRemove: CFRunLoopSource?
         var runLoopToStop: CFRunLoop?
@@ -510,6 +617,9 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             _tapThread = nil
             _tapExitSemaphore = nil
             _callbackBox = nil
+            _tapCreatedWithAccessibility = false
+            _tapCreatedWithListenEvent = false
+            _tapKeyTimestampDeduplicator.reset()
             _escTimestamps.removeAll()
         }
 
@@ -556,6 +666,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     }
 
     public func enterCaptureAtEdge(anchorPoint: CGPoint) {
+        refreshMonitoringIfPermissionsUpgraded()
         stateLock.withLock {
             _preCaptureCursorOrigin = anchorPoint
             _parkedCursorPoint = Self.safeInteriorParkPoint(near: anchorPoint)
@@ -632,6 +743,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
 
         if enabled {
+            refreshMonitoringIfPermissionsUpgraded()
             if shouldLockCursor {
                 engageHardwareCursorLock()
             }
@@ -786,22 +898,25 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                let (stillLocked, hasGlobalTap) = self.stateLock.withLock {
-                    (self._isCapturing && self._lockCursorWhileCapturing, self._eventTap != nil)
+                let stillLocked = self.stateLock.withLock {
+                    self._isCapturing && self._lockCursorWhileCapturing
                 }
                 guard stillLocked else { return }
-                if !hasGlobalTap && !NSApplication.shared.isActive {
-                    self.forceActivateCaptureProcess()
-                }
                 if let win = self._captureFocusWindow {
                     win.orderFrontRegardless()
-                    if !hasGlobalTap && NSApplication.shared.isActive && !win.isKeyWindow {
-                        win.makeKey()
+                    if !win.isKeyWindow {
+                        if AXIsProcessTrusted() {
+                            self.acquireNonActivatingPanelKeyFocusIfHitVerified(win)
+                        } else {
+                            self.forceActivateCaptureProcess()
+                        }
                     }
                     if let shield = win.contentView {
                         win.invalidateCursorRects(for: shield)
                     }
-                    self.keepMainDashboardWindowBuriedIfNeeded(excluding: win)
+                    if self._didStealActivationForFallback {
+                        self.keepMainDashboardWindowBuriedIfNeeded(excluding: win)
+                    }
                 }
                 self.setCursorHidden(true)
                 self.enforceMainThreadCursorInvisible(true)
@@ -987,24 +1102,64 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
     }
 
-    private func forceActivateCaptureProcess() {
-        let hasGlobalTap = stateLock.withLock { _eventTap != nil }
-        guard !hasGlobalTap else {
-            // With global CGEventTap + SetsCursorInBackground active, we never steal app activation
-            // or post synthetic clicks that could leak to apps underneath or pop up the dashboard.
-            BackgroundCursorBridge.enableBackgroundCursorControl()
-            engageHardwareCursorLock()
-            enforceMainThreadCursorInvisible(true)
+    /// Grants WindowServer key focus directly to our non-activating `CaptureKeyFocusPanel` without
+    /// activating `btScreen` or raising the normal dashboard window. Posts a synthetic click only
+    /// when `WindowServer` itself confirms `panel` is the frontmost hit-test window at the parked point.
+    private func acquireNonActivatingPanelKeyFocusIfHitVerified(_ panel: CaptureKeyFocusPanel) {
+        let (capturing, locked, parked) = stateLock.withLock {
+            (_isCapturing, _lockCursorWhileCapturing, _parkedCursorPoint)
+        }
+        guard capturing else { return }
+
+        panel.orderFrontRegardless()
+        if !panel.isKeyWindow {
+            panel.makeKey()
+        }
+        if let shield = panel.contentView {
+            panel.makeFirstResponder(shield)
+            panel.invalidateCursorRects(for: shield)
+        }
+
+        guard !panel.isKeyWindow, locked, AXIsProcessTrusted() else { return }
+        let targetCGPoint = parked ?? Self.currentCGMouseLocation()
+        let appKitPoint = Self.appKitScreenPoint(fromCGPoint: targetCGPoint)
+        guard panel.windowNumber > 0,
+              NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0) == panel.windowNumber
+        else {
             return
         }
+
+        guard let down = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: targetCGPoint,
+            mouseButton: .left
+        ), let up = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: targetCGPoint,
+            mouseButton: .left
+        ) else {
+            return
+        }
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCursorSyncUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticCursorSyncUserData)
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+    }
+
+    private func forceActivateCaptureProcess() {
+        _didStealActivationForFallback = true
         if NSApplication.shared.activationPolicy() != .regular {
             NSApplication.shared.setActivationPolicy(.regular)
         }
-        NSApplication.shared.activate()
-        if let focusWindow = _captureFocusWindow {
-            focusWindow.orderFrontRegardless()
-            focusWindow.makeKey()
-            keepMainDashboardWindowBuriedIfNeeded(excluding: focusWindow)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if let focusPanel = _captureFocusWindow {
+            focusPanel.makeKeyAndOrderFront(nil)
+            if let shield = focusPanel.contentView {
+                focusPanel.makeFirstResponder(shield)
+            }
+            keepMainDashboardWindowBuriedIfNeeded(excluding: focusPanel)
         }
     }
 
@@ -1038,8 +1193,18 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             }
             if let win = self._captureFocusWindow {
                 win.orderFrontRegardless()
+                if !win.isKeyWindow {
+                    if AXIsProcessTrusted() {
+                        self.acquireNonActivatingPanelKeyFocusIfHitVerified(win)
+                    } else {
+                        self.forceActivateCaptureProcess()
+                    }
+                }
                 if let shield = win.contentView {
                     win.invalidateCursorRects(for: shield)
+                }
+                if self._didStealActivationForFallback {
+                    self.keepMainDashboardWindowBuriedIfNeeded(excluding: win)
                 }
             }
             self.enforceMainThreadCursorInvisible(true)
@@ -1056,33 +1221,21 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
     private func applyMainThreadCaptureHooks(enabled: Bool, reason: CaptureExitReason? = nil) {
         if enabled {
             BackgroundCursorBridge.enableBackgroundCursorControl()
-            let (shouldLockCursor, hasGlobalTap) = stateLock.withLock {
-                (_lockCursorWhileCapturing, _eventTap != nil)
-            }
+            let shouldLockCursor = stateLock.withLock { _lockCursorWhileCapturing }
+            let liveAX = AXIsProcessTrusted()
+            let canRelyOnTapAlone = hasKeyboardCapableGlobalTap
+                && CGPreflightListenEventAccess()
+                && !IsSecureEventInputEnabled()
 
-            if !hasGlobalTap {
-                snapshotVisualWindowOrderBeforeCapture()
-                _didStealActivationForFallback = true
-            } else {
-                _previousFrontmostApp = nil
-                _wasMainWindowTopmostBeforeCapture = false
-                _windowAboveMainWindowNumber = nil
-                _didStealActivationForFallback = false
-            }
+            snapshotVisualWindowOrderBeforeCapture()
+            _didStealActivationForFallback = false
 
-            let focusWindow = ensureCaptureFocusWindow(lockCursor: shouldLockCursor)
-            focusWindow.orderFrontRegardless()
-            if !hasGlobalTap {
-                forceActivateCaptureProcess()
-            }
-            if let shield = focusWindow.contentView {
-                if !hasGlobalTap {
-                    focusWindow.makeFirstResponder(shield)
-                }
-                focusWindow.invalidateCursorRects(for: shield)
-            }
-            if !hasGlobalTap {
-                keepMainDashboardWindowBuriedIfNeeded(excluding: focusWindow)
+            let focusPanel = ensureCaptureFocusWindow(lockCursor: shouldLockCursor)
+            focusPanel.orderFrontRegardless()
+            focusPanel.makeKey()
+            if let shield = focusPanel.contentView {
+                focusPanel.makeFirstResponder(shield)
+                focusPanel.invalidateCursorRects(for: shield)
             }
 
             if _symbolicHotKeyToken == nil {
@@ -1091,14 +1244,21 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             installLocalFallbackMonitorIfNeeded()
             installDeactivateGuardIfNeeded()
 
+            if !liveAX {
+                forceActivateCaptureProcess()
+            }
+
             if shouldLockCursor {
                 enforceMainThreadCursorInvisible(true)
                 engageHardwareCursorLock()
+                if liveAX {
+                    acquireNonActivatingPanelKeyFocusIfHitVerified(focusPanel)
+                }
                 postSyntheticCursorSyncAtParkedPoint()
                 startCursorLockWatchdogIfNeeded()
 
-                // Re-assert cursor lock & invisibility across initial WindowServer settle frames
-                // without ever activating btScreen or raising its main dashboard window.
+                // Re-assert cursor lock, invisibility, and non-activating panel key focus across
+                // initial WindowServer settle frames without raising the main dashboard window.
                 for delayMs in [20, 65, 150] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
                         guard let self else { return }
@@ -1107,6 +1267,17 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                         BackgroundCursorBridge.enableBackgroundCursorControl()
                         if let win = self._captureFocusWindow {
                             win.orderFrontRegardless()
+                            if AXIsProcessTrusted() {
+                                self.acquireNonActivatingPanelKeyFocusIfHitVerified(win)
+                            }
+                            if delayMs >= 65 && !win.isKeyWindow {
+                                let needsFallbackActivation = !self.hasKeyboardCapableGlobalTap
+                                    || !CGPreflightListenEventAccess()
+                                    || IsSecureEventInputEnabled()
+                                if needsFallbackActivation {
+                                    self.forceActivateCaptureProcess()
+                                }
+                            }
                             if let shield = win.contentView {
                                 win.invalidateCursorRects(for: shield)
                             }
@@ -1119,6 +1290,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                         self.postSyntheticCursorSyncAtParkedPoint()
                     }
                 }
+            } else if !canRelyOnTapAlone && !focusPanel.isKeyWindow {
+                forceActivateCaptureProcess()
             }
         } else {
             stopCursorLockWatchdog()
@@ -1131,6 +1304,8 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                 _symbolicHotKeyToken = nil
             }
 
+            let wasPanelKey = _captureFocusWindow?.isKeyWindow ?? false
+            _captureFocusWindow?.resignKey()
             _captureFocusWindow?.orderOut(nil)
             enforceMainThreadCursorInvisible(false)
 
@@ -1143,10 +1318,12 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             if reason == .cmdTabSwitch {
                 // Keep focus neutral while user holds ⌘ so synthetic ⌘+Tab opens Dock's live App Switcher HUD.
                 _previousFrontmostApp = nil
-            } else if stoleActivation, let prev = _previousFrontmostApp {
+            } else if (stoleActivation || wasPanelKey), let prev = _previousFrontmostApp {
                 _previousFrontmostApp = nil
                 if !prev.isTerminated {
-                    NSApplication.shared.yieldActivation(to: prev)
+                    if stoleActivation {
+                        NSApplication.shared.yieldActivation(to: prev)
+                    }
                     prev.activate()
                 }
             } else {
@@ -1158,31 +1335,46 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
         }
     }
 
-    private func ensureCaptureFocusWindow(lockCursor: Bool) -> CaptureKeyFocusWindow {
+    @MainActor
+    internal static func makeFocusPanelForTesting(lockCursor: Bool) -> NSPanel {
+        let engine = MacInputCaptureEngine(lockCursorWhileCapturing: lockCursor)
+        return engine.createConfiguredFocusPanel(lockCursor: lockCursor)
+    }
+
+    private func createConfiguredFocusPanel(lockCursor: Bool) -> CaptureKeyFocusPanel {
+        let panel = CaptureKeyFocusPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        // Sit above Dock, StatusBar, and closing MenuBarExtra popovers so CaptureShieldView owns
+        // cursor hit-testing and non-activating keyboard focus without ever raising normal windows.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.worksWhenModal = true
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.acceptsMouseMovedEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        let shieldView = CaptureShieldView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        shieldView.autoresizingMask = [.width, .height]
+        panel.contentView = shieldView
+        configureFocusWindowGeometryAndMouseShield(panel, lockCursor: lockCursor)
+        return panel
+    }
+
+    private func ensureCaptureFocusWindow(lockCursor: Bool) -> CaptureKeyFocusPanel {
         if let existing = _captureFocusWindow {
             configureFocusWindowGeometryAndMouseShield(existing, lockCursor: lockCursor)
             return existing
         }
-        let win = CaptureKeyFocusWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        // Sit above Dock, StatusBar, and closing MenuBarExtra popovers so CaptureShieldView always owns cursor hit-testing.
-        win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
-        win.isOpaque = false
-        win.hasShadow = false
-        win.hidesOnDeactivate = false
-        win.isReleasedWhenClosed = false
-        win.acceptsMouseMovedEvents = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-        let shieldView = CaptureShieldView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
-        shieldView.autoresizingMask = [.width, .height]
-        win.contentView = shieldView
-        configureFocusWindowGeometryAndMouseShield(win, lockCursor: lockCursor)
-        _captureFocusWindow = win
-        return win
+        let panel = createConfiguredFocusPanel(lockCursor: lockCursor)
+        _captureFocusWindow = panel
+        return panel
     }
 
     private func configureFocusWindowGeometryAndMouseShield(_ window: NSWindow, lockCursor: Bool) {
@@ -1266,20 +1458,26 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let (capturing, hasGlobalTap, cursorLocked) = self.stateLock.withLock {
-                (self._isCapturing, self._eventTap != nil, self._cursorDisassociated)
+            let (capturing, cursorLocked) = self.stateLock.withLock {
+                (self._isCapturing, self._cursorDisassociated)
             }
             guard capturing else { return }
-            if !hasGlobalTap {
-                // Without Accessibility CGEventTap, losing frontmost focus means we can no longer
-                // capture keys — exit cleanly instead of leaving a misleading HUD on screen.
-                self.setCapturing(false, reason: .permissionRevoked)
-            } else if cursorLocked {
-                // Re-assert background cursor lock without re-activating btScreen!
+            if cursorLocked {
                 BackgroundCursorBridge.enableBackgroundCursorControl()
                 self.engageHardwareCursorLock()
                 self.setCursorHidden(true)
                 self.enforceMainThreadCursorInvisible(true)
+                if let win = self._captureFocusWindow {
+                    if AXIsProcessTrusted() {
+                        self.acquireNonActivatingPanelKeyFocusIfHitVerified(win)
+                    } else {
+                        self.forceActivateCaptureProcess()
+                    }
+                }
+            } else if !self.hasKeyboardCapableGlobalTap {
+                // Without cursor lock or keyboard-capable CGEventTap, losing focus means we can no
+                // longer capture keys — exit cleanly instead of leaving a misleading HUD on screen.
+                self.setCapturing(false, reason: .permissionRevoked)
             }
         }
     }
@@ -1342,6 +1540,10 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
         switch nsEvent.type {
         case .keyDown:
+            if let cgTS = nsEvent.cgEvent?.timestamp, cgTS != 0,
+               stateLock.withLock({ _tapKeyTimestampDeduplicator.contains(cgTS) }) {
+                return nil
+            }
             let keyCode = nsEvent.keyCode
             let modifiers = Self.hidModifiers(fromNSEventFlags: nsEvent.modifierFlags)
             let isRepeat = nsEvent.isARepeat
@@ -1407,6 +1609,10 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return nil
 
         case .keyUp:
+            if let cgTS = nsEvent.cgEvent?.timestamp, cgTS != 0,
+               stateLock.withLock({ _tapKeyTimestampDeduplicator.contains(cgTS) }) {
+                return nil
+            }
             let keyCode = nsEvent.keyCode
             _localCommandKeyTokens.removeValue(forKey: keyCode)
             let modifiers = Self.hidModifiers(fromNSEventFlags: nsEvent.modifierFlags)
@@ -1414,6 +1620,10 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             return nil
 
         case .flagsChanged:
+            if let cgTS = nsEvent.cgEvent?.timestamp, cgTS != 0,
+               stateLock.withLock({ _tapKeyTimestampDeduplicator.contains(cgTS) }) {
+                return nil
+            }
             let keyCode = nsEvent.keyCode
             if keyCode == Self.capsLockKeyCode {
                 handleCapsLockFlagEvent()
@@ -1578,6 +1788,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             }
 
             if matchedHotkey {
+                stateLock.withLock { _tapKeyTimestampDeduplicator.record(event.timestamp) }
                 if !isAutoRepeat, let toggleCallback = toggleCallback {
                     eventDispatchQueue.async {
                         toggleCallback()
@@ -1589,6 +1800,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
             if matchedSwitch {
                 // While capturing OR when >=2 devices are connected, allow instant ⌃⌥⌘Tab primary device switch!
                 if capturing {
+                    stateLock.withLock { _tapKeyTimestampDeduplicator.record(event.timestamp) }
                     if !isAutoRepeat, let switchCallback = switchCallback {
                         eventDispatchQueue.async {
                             switchCallback()
@@ -1597,6 +1809,7 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                     return nil
                 }
                 if !isAutoRepeat, let switchCallback = switchCallback {
+                    stateLock.withLock { _tapKeyTimestampDeduplicator.record(event.timestamp) }
                     eventDispatchQueue.async {
                         switchCallback()
                     }
@@ -1608,7 +1821,10 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
                 return Unmanaged.passUnretained(event)
             }
 
-            stateLock.withLock { _fnKeyDownSolo = false }
+            stateLock.withLock {
+                _fnKeyDownSolo = false
+                _tapKeyTimestampDeduplicator.record(event.timestamp)
+            }
 
             if cmdTabPassThrough && Self.isCmdTabChord(keyCode: keyCode, modifiers: modifiers) {
                 if isAutoRepeat { return nil }
@@ -1669,12 +1885,14 @@ public final class MacInputCaptureEngine: InputCaptureBackend {
 
         switch type {
         case .keyUp:
+            stateLock.withLock { _tapKeyTimestampDeduplicator.record(event.timestamp) }
             let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             let modifiers = Self.hidModifiers(from: event.flags)
             emitInputEvent(.keyUp(macKeyCode: keyCode, modifiers: modifiers))
             return nil
 
         case .flagsChanged:
+            stateLock.withLock { _tapKeyTimestampDeduplicator.record(event.timestamp) }
             let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
 
