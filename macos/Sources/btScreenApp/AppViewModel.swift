@@ -1695,9 +1695,14 @@ public final class AppViewModel: ObservableObject {
     // MARK: - Permissions Management
 
     public func refreshPermissions() {
+        let previous = permissions
         let snapshot = permissionsManager.currentSnapshot()
         permissions = snapshot
-        if !isMonitoringInput && snapshot.accessibility == .granted {
+        let axNeedsTapUpgrade = snapshot.accessibility == .granted
+            && (!isMonitoringInput || !inputCapture.hasKeyboardCapableGlobalTap)
+        let listenJustGranted = previous.inputMonitoring != .granted
+            && snapshot.inputMonitoring == .granted
+        if axNeedsTapUpgrade || listenJustGranted {
             startInputMonitoringIfPossible()
         }
         if snapshot.accessibility == .granted {
@@ -2687,8 +2692,13 @@ public final class AppViewModel: ObservableObject {
                 hotkey: settings.toggleHotkey,
                 enableTripleEsc: settings.enableTripleEscExit
             )
-            isMonitoringInput = true
-            appendLog(.capture, "全局热键与输入拦截监听已就绪")
+            let hasKeyboardTap = inputCapture.hasKeyboardCapableGlobalTap
+            isMonitoringInput = hasKeyboardTap
+            if hasKeyboardTap {
+                appendLog(.capture, "全局热键与输入拦截监听已就绪")
+            } else {
+                appendLog(.permission, "已启用屏幕边缘监听（开启「辅助功能」后自动升级后台全局热键与键盘拦截）")
+            }
         } catch {
             isMonitoringInput = false
             appendLog(.permission, "等待系统授权后启用全局拦截：\(error.localizedDescription)")
