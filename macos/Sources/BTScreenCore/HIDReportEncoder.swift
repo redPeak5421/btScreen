@@ -144,6 +144,7 @@ public final class HIDReportEncoder {
         windowsUnmappedGUIChordActive = false
         suppressAltAfterWindowsRemap = false
         currentKeyboardReport = .empty
+        trackpadProcessor.resetScrollAccumulators()
     }
 
     public func processEvent(_ event: CapturedInputEvent) -> [HIDEncodedFrame] {
@@ -388,7 +389,8 @@ public final class HIDReportEncoder {
             let steps = trackpadProcessor.processScroll(
                 deltaX: deltaX,
                 deltaY: deltaY,
-                isContinuous: isContinuous
+                isContinuous: isContinuous,
+                targetOS: targetOS
             )
             return steps.map { step in
                 .pointer(

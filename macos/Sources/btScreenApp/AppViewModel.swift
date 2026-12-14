@@ -747,6 +747,44 @@ private final class OfflineShortcutFlagBox: @unchecked Sendable {
     }
 }
 
+private final class LifecycleObserverTokens: @unchecked Sendable {
+    private let lock = NSLock()
+    private var workspace: [NSObjectProtocol] = []
+    private var app: [NSObjectProtocol] = []
+    private var distributed: [NSObjectProtocol] = []
+
+    func addWorkspace(_ token: NSObjectProtocol) {
+        lock.withLock { workspace.append(token) }
+    }
+
+    func addApp(_ token: NSObjectProtocol) {
+        lock.withLock { app.append(token) }
+    }
+
+    func addDistributed(_ token: NSObjectProtocol) {
+        lock.withLock { distributed.append(token) }
+    }
+
+    func removeAll() {
+        let (ws, ap, dist) = lock.withLock {
+            let snapshot = (workspace, app, distributed)
+            workspace.removeAll()
+            app.removeAll()
+            distributed.removeAll()
+            return snapshot
+        }
+        for token in ws {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        for token in ap {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in dist {
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 public final class AppViewModel: ObservableObject {
     private static let settingsStorageKey = "com.btscreen.settings.v1"
@@ -796,6 +834,7 @@ public final class AppViewModel: ObservableObject {
     @Published public private(set) var updateStatus: SoftwareUpdateStatus = .idle
     @Published public var requestedSidebarSection: SidebarSection? = nil
     @Published public private(set) var windowsPairingCode: String = ""
+    @Published public private(set) var macNaturalScrollingEnabled: Bool = true
 
     /// Injectable AirDrop launcher (defaults to `ShortcutProvisioner.shareViaAirDrop(fileURLs:)`).
     public var airDropLauncher: ([URL]) -> Bool {
@@ -845,9 +884,7 @@ public final class AppViewModel: ObservableObject {
     private var hasBootstrapped = false
     private var permissionPollTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var appObservers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
+    private let lifecycleObservers = LifecycleObserverTokens()
 
     public init() {
         var loadedSettings = Self.loadSettings()
@@ -876,6 +913,7 @@ public final class AppViewModel: ObservableObject {
         )
 
         self.settings = loadedSettings
+        self.macNaturalScrollingEnabled = Self.readMacNaturalScrollingEnabled()
         self.classicTransport = classic
         self.bleTransport = ble
         self.lanTransport = lan
@@ -940,6 +978,26 @@ public final class AppViewModel: ObservableObject {
         wireDiscoveryCallbacks()
         observeSystemLifecycle()
         syncActiveTargetPipelineAndInputCapture()
+    }
+
+    deinit {
+        lifecycleObservers.removeAll()
+    }
+
+    /// Reads macOS global "Natural scrolling" (`com.apple.swipescrolldirection`), defaulting to `true` when unset.
+    public static func readMacNaturalScrollingEnabled() -> Bool {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
+        return CFPreferencesCopyAppValue(
+            "com.apple.swipescrolldirection" as CFString,
+            kCFPreferencesAnyApplication
+        ) as? Bool ?? true
+    }
+
+    public func refreshMacScrollDirection() {
+        let current = Self.readMacNaturalScrollingEnabled()
+        if macNaturalScrollingEnabled != current {
+            macNaturalScrollingEnabled = current
+        }
     }
 
     // MARK: - Computed Helpers
@@ -1296,20 +1354,7 @@ public final class AppViewModel: ObservableObject {
         activeTransport.stopAdvertising()
         lanTransport.stopAdvertising()
 
-        for token in workspaceObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(token)
-        }
-        workspaceObservers.removeAll()
-
-        for token in appObservers {
-            NotificationCenter.default.removeObserver(token)
-        }
-        appObservers.removeAll()
-
-        for token in distributedObservers {
-            DistributedNotificationCenter.default().removeObserver(token)
-        }
-        distributedObservers.removeAll()
+        lifecycleObservers.removeAll()
     }
 
     // MARK: - Transport & Connection Actions
@@ -2805,7 +2850,7 @@ public final class AppViewModel: ObservableObject {
                 self?.exportOfflineClipboardShortcutViaAirDrop()
             }
         }
-        appObservers.append(offlineExportToken)
+        lifecycleObservers.addApp(offlineExportToken)
 
         transferServer.onStatusChanged = { [weak self] newStatus in
             Task { @MainActor [weak self] in
@@ -3383,6 +3428,10 @@ public final class AppViewModel: ObservableObject {
         pipeline.updateSettings(new)
         shadowTrackpadProcessor.updateSettings(new)
 
+        if old.phoneScrollDirection != new.phoneScrollDirection {
+            appendLog(.capture, "手机上下滑动方向已切换为：\(new.phoneScrollDirection.displayName)")
+        }
+
         if old.toggleHotkey != new.toggleHotkey || old.enableTripleEscExit != new.enableTripleEscExit {
             inputCapture.updateHotkey(new.toggleHotkey, enableTripleEsc: new.enableTripleEscExit)
         }
@@ -3473,7 +3522,7 @@ public final class AppViewModel: ObservableObject {
                 self.stopCapture(reason: .systemSleepOrLock)
             }
         }
-        workspaceObservers.append(sleepToken)
+        lifecycleObservers.addWorkspace(sleepToken)
 
         let screenSleepToken = wsCenter.addObserver(
             forName: NSWorkspace.screensDidSleepNotification,
@@ -3485,7 +3534,7 @@ public final class AppViewModel: ObservableObject {
                 self.stopCapture(reason: .systemSleepOrLock)
             }
         }
-        workspaceObservers.append(screenSleepToken)
+        lifecycleObservers.addWorkspace(screenSleepToken)
 
         let activeToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -3494,9 +3543,10 @@ public final class AppViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshPermissions()
+                self?.refreshMacScrollDirection()
             }
         }
-        appObservers.append(activeToken)
+        lifecycleObservers.addApp(activeToken)
 
         let screenChangeToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -3507,7 +3557,7 @@ public final class AppViewModel: ObservableObject {
                 self?.reconfigureDisplayRouterAndStubs()
             }
         }
-        appObservers.append(screenChangeToken)
+        lifecycleObservers.addApp(screenChangeToken)
 
         let lockToken = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"),
@@ -3519,7 +3569,18 @@ public final class AppViewModel: ObservableObject {
                 self.stopCapture(reason: .systemSleepOrLock)
             }
         }
-        distributedObservers.append(lockToken)
+        lifecycleObservers.addDistributed(lockToken)
+
+        let scrollDirToken = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("SwipeScrollDirectionDidChangeNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshMacScrollDirection()
+            }
+        }
+        lifecycleObservers.addDistributed(scrollDirToken)
     }
 
     private func appendLog(_ category: DiagnosticEntry.Category, _ message: String) {

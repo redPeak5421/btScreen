@@ -400,35 +400,129 @@ struct BTScreenCoreTests {
         #expect(fastSmooth > fastLinear)
     }
 
-    @Test("TrackpadProcessor natural scrolling polarity and horizontal toggle")
+    @Test("TrackpadProcessor phone scroll polarity, Windows preservation, horizontal toggle, and accumulator reset")
     func trackpadProcessorNaturalScrollingAndHorizontalToggle() {
         var settings = BTScreenSettings.default
         settings.scrollSensitivity = 1.0
         settings.naturalScrolling = true
+        settings.phoneScrollDirection = .followMac
         settings.enableHorizontalScroll = true
 
         let processor = TrackpadProcessor(settings: settings)
 
-        // Continuous scroll: 8.0 * 0.5 / 8.0 = 0.5 per step -> 2 steps emit 1 wheel tick
-        #expect(processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true).isEmpty)
-        let naturalContinuous = processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true)
-        #expect(naturalContinuous.count == 1)
-        #expect(naturalContinuous[0].wheelV == 1)
-        #expect(naturalContinuous[0].wheelH == 1)
+        // 1. iOS + .followMac (default): negates deltaY so phone content tracks Mac live direction,
+        //    while keeping horizontal scroll (+1.0) unaffected.
+        //    Continuous scroll: 8.0 * 0.5 / 8.0 = 0.5 per step -> 2 steps emit 1 wheel tick.
+        #expect(processor.processScroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true, targetOS: .ios).isEmpty)
+        let iosFollowUp = processor.processScroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true, targetOS: .ios)
+        #expect(iosFollowUp.count == 1)
+        #expect(iosFollowUp[0].wheelV == 1)
+        #expect(iosFollowUp[0].wheelH == 1)
+
+        // Positive deltaY (Mac content moves DOWN) -> negative wheelV on iOS (iOS content moves DOWN)
+        let iosFollowDownDiscrete = processor.processScroll(deltaX: -4.0, deltaY: 6.0, isContinuous: false, targetOS: .ios)
+        #expect(iosFollowDownDiscrete.count == 1)
+        #expect(iosFollowDownDiscrete[0].wheelV == -3)
+        #expect(iosFollowDownDiscrete[0].wheelH == -2)
+
+        // Negative deltaY discrete -> positive wheelV on iOS
+        let iosFollowUpDiscrete = processor.processScroll(deltaX: 0.0, deltaY: -4.0, isContinuous: false, targetOS: .ios)
+        #expect(iosFollowUpDiscrete.count == 1)
+        #expect(iosFollowUpDiscrete[0].wheelV == 2)
+        #expect(iosFollowUpDiscrete[0].wheelH == 0)
+
+        // 2. Legacy naturalScrolling == false MUST NOT alter .ios scroll polarity
+        settings.naturalScrolling = false
+        processor.updateSettings(settings)
+        let iosUnaffectedByLegacy = processor.processScroll(deltaX: 4.0, deltaY: -6.0, isContinuous: false, targetOS: .ios)
+        #expect(iosUnaffectedByLegacy.count == 1)
+        #expect(iosUnaffectedByLegacy[0].wheelV == 3)
+        #expect(iosUnaffectedByLegacy[0].wheelH == 2)
+
+        // 3. Switching to .inverted flips ONLY vertical scroll on iOS and clears pending vertical accumulator
+        //    Prime fractional vertical remainder first (0.5 tick), then switch polarity and verify it was cleared.
+        settings.naturalScrolling = true
+        processor.updateSettings(settings)
+        #expect(processor.processScroll(deltaX: 0.0, deltaY: -8.0, isContinuous: true, targetOS: .ios).isEmpty)
+        settings.phoneScrollDirection = .inverted
+        processor.updateSettings(settings)
+        // If remainder wasn't cleared, -8.0 -> -0.5 would cancel +0.5; with clear, 2 steps of -8.0 emit -1.
+        #expect(processor.processScroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true, targetOS: .ios).isEmpty)
+        let iosInvertedContinuous = processor.processScroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true, targetOS: .ios)
+        #expect(iosInvertedContinuous.count == 1)
+        #expect(iosInvertedContinuous[0].wheelV == -1)
+        #expect(iosInvertedContinuous[0].wheelH == 1)
+
+        let iosInvertedPosDiscrete = processor.processScroll(deltaX: 4.0, deltaY: 6.0, isContinuous: false, targetOS: .ios)
+        #expect(iosInvertedPosDiscrete.count == 1)
+        #expect(iosInvertedPosDiscrete[0].wheelV == 3)
+        #expect(iosInvertedPosDiscrete[0].wheelH == 2)
+
+        // 4. Horizontal scroll toggle on iOS
+        settings.enableHorizontalScroll = false
+        processor.updateSettings(settings)
+        let iosVerticalOnly = processor.processScroll(deltaX: 10.0, deltaY: 4.0, isContinuous: false, targetOS: .ios)
+        #expect(iosVerticalOnly.count == 1)
+        #expect(iosVerticalOnly[0].wheelV == 2)
+        #expect(iosVerticalOnly[0].wheelH == 0)
+
+        // 5. Windows target ignores phoneScrollDirection and strictly follows naturalScrolling
+        settings.enableHorizontalScroll = true
+        settings.naturalScrolling = true
+        settings.phoneScrollDirection = .followMac
+        processor.updateSettings(settings)
+        #expect(processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true, targetOS: .windows).isEmpty)
+        let winNatural = processor.processScroll(deltaX: 8.0, deltaY: 8.0, isContinuous: true, targetOS: .windows)
+        #expect(winNatural.count == 1)
+        #expect(winNatural[0].wheelV == 1)
+        #expect(winNatural[0].wheelH == 1)
+
+        settings.phoneScrollDirection = .inverted
+        processor.updateSettings(settings)
+        let winStillNatural = processor.processScroll(deltaX: 4.0, deltaY: 6.0, isContinuous: false, targetOS: .windows)
+        #expect(winStillNatural.count == 1)
+        #expect(winStillNatural[0].wheelV == 3)
+        #expect(winStillNatural[0].wheelH == 2)
 
         settings.naturalScrolling = false
         processor.updateSettings(settings)
-        let classicDiscrete = processor.processScroll(deltaX: 4.0, deltaY: 6.0, isContinuous: false)
-        #expect(classicDiscrete.count == 1)
-        #expect(classicDiscrete[0].wheelV == -3)
-        #expect(classicDiscrete[0].wheelH == -2)
+        let winClassic = processor.processScroll(deltaX: 4.0, deltaY: 6.0, isContinuous: false, targetOS: .windows)
+        #expect(winClassic.count == 1)
+        #expect(winClassic[0].wheelV == -3)
+        #expect(winClassic[0].wheelH == -2)
+    }
 
-        settings.enableHorizontalScroll = false
-        processor.updateSettings(settings)
-        let verticalOnly = processor.processScroll(deltaX: 10.0, deltaY: 4.0, isContinuous: false)
-        #expect(verticalOnly.count == 1)
-        #expect(verticalOnly[0].wheelV == -2)
-        #expect(verticalOnly[0].wheelH == 0)
+    @Test("HIDReportEncoder routes scroll polarity by targetOS and resets scroll accumulators on switch")
+    func encoderScrollRoutesByTargetOSAndResetsAccumulators() {
+        var settings = BTScreenSettings.default
+        settings.scrollSensitivity = 1.0
+        settings.naturalScrolling = true
+        settings.phoneScrollDirection = .followMac
+        settings.enableHorizontalScroll = true
+
+        let encoder = HIDReportEncoder(settings: settings)
+        #expect(encoder.targetOS == .ios)
+
+        // iOS (.followMac): Mac content UP (deltaY < 0) -> positive wheelV (+1); horizontal unchanged (+1)
+        let iosFrames = encoder.processEvent(.scroll(deltaX: 16.0, deltaY: -16.0, isContinuous: true))
+        #expect(iosFrames == [.pointer(PointerReport(wheelV: 1, wheelH: 1))])
+
+        // Accumulate 0.5 sub-tick on iOS, then switch targetOS to .windows -> must clear scroll accumulators
+        #expect(encoder.processEvent(.scroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true)).isEmpty)
+        encoder.setTargetOS(.windows)
+        #expect(encoder.targetOS == .windows)
+
+        // If accumulators were NOT cleared, +0.5 + (-0.5) on V would cancel or +0.5 + +0.5 on H would emit immediately.
+        #expect(encoder.processEvent(.scroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true)).isEmpty)
+        let winFrames = encoder.processEvent(.scroll(deltaX: 8.0, deltaY: -8.0, isContinuous: true))
+        #expect(winFrames == [.pointer(PointerReport(wheelV: -1, wheelH: 1))])
+
+        // Switch back to .ios with .inverted live update
+        encoder.setTargetOS(.ios)
+        settings.phoneScrollDirection = .inverted
+        encoder.updateSettings(settings)
+        let iosInvertedFrames = encoder.processEvent(.scroll(deltaX: 4.0, deltaY: -6.0, isContinuous: false))
+        #expect(iosInvertedFrames == [.pointer(PointerReport(wheelV: -3, wheelH: 2))])
     }
 
     // MARK: - 5. HIDPProtocolHandler Tests
@@ -557,6 +651,7 @@ struct BTScreenCoreTests {
 
         let migrated = try JSONDecoder().decode(BTScreenSettings.self, from: legacyJSON)
         #expect(migrated.pointerSensitivity == 1.4)
+        #expect(migrated.phoneScrollDirection == .followMac)
         #expect(migrated.savedDevices.isEmpty)
         #expect(migrated.primaryDeviceID == nil)
         #expect(migrated.multiDeviceRoutingMode == .singlePrimary)
@@ -583,6 +678,7 @@ struct BTScreenCoreTests {
         updated.savedDevices = [record1, record2]
         updated.primaryDeviceID = record2.id
         updated.multiDeviceRoutingMode = .keyboardBroadcast
+        updated.phoneScrollDirection = .inverted
 
         let encoded = try JSONEncoder().encode(updated)
         let decoded = try JSONDecoder().decode(BTScreenSettings.self, from: encoded)
@@ -590,6 +686,7 @@ struct BTScreenCoreTests {
         #expect(decoded.savedDevices.map(\.alias) == ["主力 iPhone", "工作测试机"])
         #expect(decoded.primaryDeviceID == record2.id)
         #expect(decoded.multiDeviceRoutingMode == .keyboardBroadcast)
+        #expect(decoded.phoneScrollDirection == .inverted)
 
         // Verify hot-switching primary device during held hotkey modifiers suppresses stray modifier bleed
         let encoder = HIDReportEncoder(settings: .default)

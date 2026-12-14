@@ -44,6 +44,7 @@ export component MainWindow inherits Window {
     in-out property <string> host-input: "";
     in-out property <string> pairing-code-input: "";
     in-out property <bool> enable-edge-transition: true;
+    in-out property <bool> phone-scroll-follow-host: true;
     in-out property <bool> minimize-on-close: true;
     in-out property <bool> launch-at-login: false;
 
@@ -101,6 +102,7 @@ export component MainWindow inherits Window {
     callback remote-os-changed(int);
     callback remote-preset-changed(int);
     callback edge-transition-toggled(bool);
+    callback set-phone-scroll-follow-host(bool);
     callback launch-at-login-toggled(bool);
     callback canvas-drag-to(length, length, length, length);
 
@@ -396,6 +398,7 @@ export component MainWindow inherits Window {
                 height: parent.height;
                 local-displays: root.local-displays;
                 enable-edge-transition <=> root.enable-edge-transition;
+                phone-scroll-follow-host <=> root.phone-scroll-follow-host;
                 minimize-on-close <=> root.minimize-on-close;
                 launch-at-login <=> root.launch-at-login;
                 is-connected: root.is-connected;
@@ -406,6 +409,7 @@ export component MainWindow inherits Window {
                 log-count: root.log-count;
                 refresh-displays-clicked => { root.refresh-displays-clicked(); }
                 edge-transition-toggled(v) => { root.edge-transition-toggled(v); }
+                set-phone-scroll-follow-host(v) => { root.set-phone-scroll-follow-host(v); }
                 launch-at-login-toggled(v) => { root.launch-at-login-toggled(v); }
                 run-self-test-clicked => { root.run-self-test-clicked(); }
                 minimize-to-tray-clicked => { root.minimize-to-tray-clicked(); }

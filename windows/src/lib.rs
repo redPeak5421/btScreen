@@ -18,6 +18,7 @@ pub mod drag_drop;
 pub mod input_capture;
 pub mod input_inject;
 pub mod peer_server;
+pub mod preferences;
 pub mod protocol;
 pub mod scancode;
 pub mod session;
