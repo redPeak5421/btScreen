@@ -1327,6 +1327,7 @@ export component GuidePage inherits ScrollView {
 export component SettingsPage inherits ScrollView {
     in property <[DisplayRowItem]> local-displays: [];
     in-out property <bool> enable-edge-transition: true;
+    in-out property <bool> phone-scroll-follow-host: true;
     in-out property <bool> minimize-on-close: true;
     in-out property <bool> launch-at-login: false;
     in property <bool> is-connected: false;
@@ -1338,6 +1339,7 @@ export component SettingsPage inherits ScrollView {
 
     callback refresh-displays-clicked();
     callback edge-transition-toggled(bool);
+    callback set-phone-scroll-follow-host(bool);
     callback launch-at-login-toggled(bool);
     callback run-self-test-clicked();
     callback minimize-to-tray-clicked();
@@ -1495,6 +1497,77 @@ export component SettingsPage inherits ScrollView {
                             color: Theme.text-secondary;
                             font-size: 11px;
                             vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Phone Vertical Scroll Direction Row
+                Rectangle {
+                    height: 46px;
+                    border-radius: 9px;
+                    background: Theme.tile-bg;
+
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: "手机上下滑动方向";
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "连接手机后默认与当前 Windows 触控板/滚轮上下滑动方向一致，可随时反转";
+                                color: Theme.text-secondary;
+                                font-size: 10.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 13px;
+                            background: Theme.card-bg;
+                            border-width: 1px;
+                            border-color: Theme.tile-border;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+
+                                SegmentedChip {
+                                    label: "与本机相同";
+                                    selected: root.phone-scroll-follow-host;
+                                    active-color: Theme.brand-sapphire;
+                                    clicked => {
+                                        if (!root.phone-scroll-follow-host) {
+                                            root.phone-scroll-follow-host = true;
+                                            root.set-phone-scroll-follow-host(true);
+                                        }
+                                    }
+                                }
+                                SegmentedChip {
+                                    label: "与本机相反";
+                                    selected: !root.phone-scroll-follow-host;
+                                    active-color: Theme.brand-sapphire;
+                                    clicked => {
+                                        if (root.phone-scroll-follow-host) {
+                                            root.phone-scroll-follow-host = false;
+                                            root.set-phone-scroll-follow-host(false);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

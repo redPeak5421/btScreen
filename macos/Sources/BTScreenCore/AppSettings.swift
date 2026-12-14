@@ -496,6 +496,21 @@ public enum WindowsInputSwitchShortcut: String, CaseIterable, Codable, Identifia
     }
 }
 
+/// Vertical scroll direction policy when controlling a connected phone or iPad (iOS / iPadOS).
+public enum PhoneScrollDirection: String, CaseIterable, Codable, Identifiable, Sendable {
+    case followMac = "followMac"
+    case inverted = "inverted"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .followMac: return "与 Mac 相同"
+        case .inverted: return "与 Mac 相反"
+        }
+    }
+}
+
 /// Release track used when checking GitHub Releases for application updates.
 public enum UpdateChannel: String, CaseIterable, Codable, Identifiable, Sendable {
     /// Stable GitHub Releases only (`prerelease == false`).
@@ -544,6 +559,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
     public var accelerationCurve: PointerAccelerationCurve
     public var scrollSensitivity: Double         // 0.3 ... 3.0
     public var naturalScrolling: Bool
+    public var phoneScrollDirection: PhoneScrollDirection
     public var enableHorizontalScroll: Bool
     public var toggleHotkey: HotkeyCombo
     public var switchDeviceHotkey: HotkeyCombo
@@ -588,6 +604,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
         accelerationCurve: .smooth,
         scrollSensitivity: 1.0,
         naturalScrolling: true,
+        phoneScrollDirection: .followMac,
         enableHorizontalScroll: true,
         toggleHotkey: .defaultToggle,
         switchDeviceHotkey: .defaultSwitchDevice,
@@ -622,6 +639,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
         accelerationCurve: PointerAccelerationCurve,
         scrollSensitivity: Double,
         naturalScrolling: Bool,
+        phoneScrollDirection: PhoneScrollDirection = .followMac,
         enableHorizontalScroll: Bool,
         toggleHotkey: HotkeyCombo,
         switchDeviceHotkey: HotkeyCombo = .defaultSwitchDevice,
@@ -654,6 +672,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
         self.accelerationCurve = accelerationCurve
         self.scrollSensitivity = scrollSensitivity
         self.naturalScrolling = naturalScrolling
+        self.phoneScrollDirection = phoneScrollDirection
         self.enableHorizontalScroll = enableHorizontalScroll
         self.toggleHotkey = toggleHotkey
         self.switchDeviceHotkey = switchDeviceHotkey
@@ -690,6 +709,7 @@ public struct BTScreenSettings: Equatable, Codable, Sendable {
         self.accelerationCurve = try c.decodeIfPresent(PointerAccelerationCurve.self, forKey: .accelerationCurve) ?? d.accelerationCurve
         self.scrollSensitivity = try c.decodeIfPresent(Double.self, forKey: .scrollSensitivity) ?? d.scrollSensitivity
         self.naturalScrolling = try c.decodeIfPresent(Bool.self, forKey: .naturalScrolling) ?? d.naturalScrolling
+        self.phoneScrollDirection = try c.decodeIfPresent(PhoneScrollDirection.self, forKey: .phoneScrollDirection) ?? d.phoneScrollDirection
         self.enableHorizontalScroll = try c.decodeIfPresent(Bool.self, forKey: .enableHorizontalScroll) ?? d.enableHorizontalScroll
         self.toggleHotkey = try c.decodeIfPresent(HotkeyCombo.self, forKey: .toggleHotkey) ?? d.toggleHotkey
         self.switchDeviceHotkey = try c.decodeIfPresent(HotkeyCombo.self, forKey: .switchDeviceHotkey) ?? d.switchDeviceHotkey

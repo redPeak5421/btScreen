@@ -27,8 +27,14 @@ public final class TrackpadProcessor {
 
     /// Updates sensitivity, acceleration curve, and scroll preferences live.
     public func updateSettings(_ settings: BTScreenSettings) {
+        let oldSettings = self.settings
         self.settings = settings
-        if !settings.enableHorizontalScroll {
+        if oldSettings.phoneScrollDirection != settings.phoneScrollDirection
+            || oldSettings.naturalScrolling != settings.naturalScrolling {
+            scrollAccumulatorV = 0.0
+        }
+        if oldSettings.naturalScrolling != settings.naturalScrolling
+            || !settings.enableHorizontalScroll {
             scrollAccumulatorH = 0.0
         }
     }
@@ -64,17 +70,35 @@ public final class TrackpadProcessor {
     }
 
     /// Converts continuous trackpad pixel scroll deltas or discrete mouse wheel ticks into
-    /// HID vertical wheel / horizontal AC Pan steps, respecting sensitivity, natural scrolling,
-    /// and horizontal scroll toggle.
-    public func processScroll(deltaX: Double, deltaY: Double, isContinuous: Bool) -> [(wheelV: Int8, wheelH: Int8)] {
+    /// HID vertical wheel / horizontal AC Pan steps, respecting target OS polarity, sensitivity,
+    /// phone scroll direction, and horizontal scroll toggle.
+    public func processScroll(
+        deltaX: Double,
+        deltaY: Double,
+        isContinuous: Bool,
+        targetOS: TargetOperatingSystem = .ios
+    ) -> [(wheelV: Int8, wheelH: Int8)] {
         guard deltaX.isFinite, deltaY.isFinite else { return [] }
-        let polarity: Double = settings.naturalScrolling ? 1.0 : -1.0
-        let divisor: Double = isContinuous ? Self.continuousScrollPixelsPerTick : 1.0
-        let factor = (settings.scrollSensitivity * Self.baseScrollScale * polarity) / divisor
 
-        scrollAccumulatorV += deltaY * factor
+        let verticalPolarity: Double
+        let horizontalPolarity: Double
+        switch targetOS {
+        case .ios:
+            // macOS CGEvent deltaY < 0 means content moves UP; iOS BLE HID wheelV > 0 moves content UP.
+            // Negating deltaY makes phone vertical scroll automatically follow Mac's live scroll direction.
+            verticalPolarity = settings.phoneScrollDirection == .followMac ? -1.0 : 1.0
+            horizontalPolarity = 1.0
+        case .windows:
+            verticalPolarity = settings.naturalScrolling ? 1.0 : -1.0
+            horizontalPolarity = settings.naturalScrolling ? 1.0 : -1.0
+        }
+
+        let divisor: Double = isContinuous ? Self.continuousScrollPixelsPerTick : 1.0
+        let baseFactor = (settings.scrollSensitivity * Self.baseScrollScale) / divisor
+
+        scrollAccumulatorV += deltaY * baseFactor * verticalPolarity
         if settings.enableHorizontalScroll {
-            scrollAccumulatorH += deltaX * factor
+            scrollAccumulatorH += deltaX * baseFactor * horizontalPolarity
         } else {
             scrollAccumulatorH = 0.0
         }
@@ -86,6 +110,12 @@ public final class TrackpadProcessor {
         scrollAccumulatorH -= Double(totalH)
 
         return splitAxisPairs(totalA: totalV, totalB: totalH).map { (wheelV: $0.0, wheelH: $0.1) }
+    }
+
+    /// Clears fractional vertical and horizontal scroll accumulators without disturbing pointer remainders.
+    public func resetScrollAccumulators() {
+        scrollAccumulatorV = 0.0
+        scrollAccumulatorH = 0.0
     }
 
     /// Clears all fractional pointer and scroll accumulators.

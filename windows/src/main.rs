@@ -13,7 +13,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -41,6 +41,7 @@ use btscreen_win_agent::input_inject::{InputInjector, Win32InputInjector};
 use btscreen_win_agent::peer_server::{
     edge_label_zh, start_peer_server, PeerServerEvent, PeerServerHandle,
 };
+use btscreen_win_agent::preferences::{map_phone_wheel_v, PhoneScrollDirection, UserPreferences};
 use btscreen_win_agent::protocol::{DisplayDescriptor, ScreenEdge, DEFAULT_LAN_PORT};
 use btscreen_win_agent::session::{
     run_client_session, start_mock_mac_hub, AgentConfig, MockMacHubConfig, PairedHostStore,
@@ -615,6 +616,7 @@ fn run_embedded_self_test() -> Result<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_ble_capture_handle(
     slot: &Arc<Mutex<Option<Win32CaptureHandle>>>,
     displays: Vec<DisplayDescriptor>,
@@ -622,6 +624,7 @@ fn ensure_ble_capture_handle(
     ble_sender: BleHidSender,
     ble_connected_flag: Arc<AtomicBool>,
     edge_enabled_flag: Arc<AtomicBool>,
+    phone_scroll_direction: Arc<AtomicU8>,
     geo_arc: Arc<Mutex<CanvasGeometryState>>,
     ui_weak: Weak<MainWindow>,
     logs: Arc<SharedLogBuffer>,
@@ -763,7 +766,11 @@ fn ensure_ble_capture_handle(
                         ble_sender.send_mouse(buttons, 0, 0, 0, 0);
                     }
                     CapturedWinEvent::Wheel { v, h } => {
-                        ble_sender.send_mouse(held_buttons, 0, 0, v, h);
+                        let direction = PhoneScrollDirection::from_u8(
+                            phone_scroll_direction.load(Ordering::Relaxed),
+                        );
+                        let mapped_v = map_phone_wheel_v(v, direction);
+                        ble_sender.send_mouse(held_buttons, 0, 0, mapped_v, h);
                     }
                     CapturedWinEvent::Keyboard(rep) => {
                         // Automatically map Windows Ctrl+A/C/V/X/Z/Y/F/S/H/Space -> iOS Cmd (⌘)!
@@ -872,12 +879,18 @@ fn main() -> Result<()> {
         .try_init();
 
     let ui = MainWindow::new().context("failed to initialize Slint MainWindow")?;
+    let initial_prefs = UserPreferences::load_default();
     ui.set_launch_at_login(is_launch_at_login_enabled());
+    ui.set_phone_scroll_follow_host(initial_prefs.phone_scroll_direction.is_follow_host());
     let logs = Arc::new(SharedLogBuffer::new());
     let active_outbound_stop: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
     let app_exiting = Arc::new(AtomicBool::new(false));
     let ble_connected_flag = Arc::new(AtomicBool::new(false));
     let edge_enabled_flag = Arc::new(AtomicBool::new(true));
+    let phone_scroll_direction = Arc::new(AtomicU8::new(
+        initial_prefs.phone_scroll_direction.to_u8(),
+    ));
+    let user_prefs = Arc::new(Mutex::new(initial_prefs));
     let ble_capture_slot: Arc<Mutex<Option<Win32CaptureHandle>>> = Arc::new(Mutex::new(None));
 
     let local_hostname = std::env::var("COMPUTERNAME")
@@ -992,6 +1005,7 @@ fn main() -> Result<()> {
         let host_name_ble = local_hostname.clone();
         let ble_conn_ble = ble_connected_flag.clone();
         let edge_en_ble = edge_enabled_flag.clone();
+        let phone_scroll_ble = phone_scroll_direction.clone();
         let cap_slot_ble = ble_capture_slot.clone();
         let dev_state_ble = device_state.clone();
 
@@ -1089,6 +1103,7 @@ fn main() -> Result<()> {
                             sender,
                             ble_conn_ble.clone(),
                             edge_en_ble.clone(),
+                            phone_scroll_ble.clone(),
                             geo_ble.clone(),
                             ui_weak_ble.clone(),
                             logs_ble.clone(),
@@ -1421,6 +1436,7 @@ fn main() -> Result<()> {
         let cap_slot = ble_capture_slot.clone();
         let ble_conn = ble_connected_flag.clone();
         let edge_en = edge_enabled_flag.clone();
+        let phone_scroll_dir = phone_scroll_direction.clone();
         let geo_arc = canvas_geo.clone();
         let logs = logs.clone();
 
@@ -1442,6 +1458,7 @@ fn main() -> Result<()> {
                     sender,
                     ble_conn.clone(),
                     edge_en.clone(),
+                    phone_scroll_dir.clone(),
                     geo_arc.clone(),
                     ui_weak.clone(),
                     logs.clone(),
@@ -1533,6 +1550,38 @@ fn main() -> Result<()> {
                         let _ = slint::quit_event_loop();
                         break;
                     }
+                }
+            }
+        });
+    }
+
+    // Phone vertical scroll direction preference (live atomic update + JSON persistence)
+    {
+        let ui_weak = ui.as_weak();
+        let logs = logs.clone();
+        let scroll_dir_atomic = phone_scroll_direction.clone();
+        let prefs_arc = user_prefs.clone();
+        ui.on_set_phone_scroll_follow_host(move |follow_host| {
+            let direction = PhoneScrollDirection::from_follow_host(follow_host);
+            scroll_dir_atomic.store(direction.to_u8(), Ordering::Relaxed);
+
+            let save_result = {
+                let mut prefs = prefs_arc.lock().unwrap_or_else(|e| e.into_inner());
+                prefs.phone_scroll_direction = direction;
+                prefs.save_default()
+            };
+
+            match save_result {
+                Ok(()) => {
+                    let msg = if follow_host {
+                        "手机上下滑动方向已设为：与本机相同（默认同步 Windows 触控板/滚轮方向）"
+                    } else {
+                        "手机上下滑动方向已设为：与本机相反（已实时反转）"
+                    };
+                    push_log(&ui_weak, &logs, msg);
+                }
+                Err(err) => {
+                    push_log(&ui_weak, &logs, format!("保存手机滑动方向设置失败：{err:#}"));
                 }
             }
         });

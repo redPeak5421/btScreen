@@ -26,11 +26,13 @@ struct WindowsAndLANTests {
 
         let decodedSettings = try JSONDecoder().decode(BTScreenSettings.self, from: legacySettingsJSON)
         #expect(decodedSettings.pointerSensitivity == 1.25)
+        #expect(decodedSettings.phoneScrollDirection == .followMac)
         #expect(decodedSettings.enableWindowsLANServer == true)
         #expect(decodedSettings.windowsLANPort == 58221)
         #expect(decodedSettings.windowsInputSwitchShortcut == .winSpace)
 
         var updated = decodedSettings
+        updated.phoneScrollDirection = .inverted
         updated.enableWindowsLANServer = false
         updated.windowsLANPort = 59000
         updated.windowsInputSwitchShortcut = .ctrlSpace

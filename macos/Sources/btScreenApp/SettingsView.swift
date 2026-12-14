@@ -36,6 +36,7 @@ public struct SettingsView: View {
         }
         .onAppear {
             viewModel.refreshPermissions()
+            viewModel.refreshMacScrollDirection()
         }
         .onDisappear {
             stopRecordingHotkey()
@@ -156,12 +157,73 @@ public struct SettingsView: View {
                 )
             }
 
+            phoneScrollDirectionTile
+
             HStack(spacing: 12) {
                 toggleRow("进入设备时显示顶部胶囊提示", isOn: $viewModel.settings.showFloatingHUD)
                 toggleRow("进入设备时隐藏电脑光标", isOn: $viewModel.settings.lockLocalCursorWhileCapturing)
             }
         }
         .glassCard()
+    }
+
+    private var phoneScrollDirectionHint: String {
+        switch (viewModel.macNaturalScrollingEnabled, viewModel.settings.phoneScrollDirection) {
+        case (true, .followMac):
+            return "当前 Mac 触控板：双指上滑内容上移 · 手机已默认同步"
+        case (true, .inverted):
+            return "当前 Mac 触控板：双指上滑内容上移 · 手机已设为反向（上滑内容下移）"
+        case (false, .followMac):
+            return "当前 Mac 触控板：双指上滑内容下移 · 手机已默认同步"
+        case (false, .inverted):
+            return "当前 Mac 触控板：双指上滑内容下移 · 手机已设为反向（上滑内容上移）"
+        }
+    }
+
+    private var phoneScrollDirectionTile: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("手机上下滑动方向")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 4) {
+                    ForEach(PhoneScrollDirection.allCases) { option in
+                        let isSelected = viewModel.settings.phoneScrollDirection == option
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                viewModel.settings.phoneScrollDirection = option
+                            }
+                        } label: {
+                            Text(option.displayName)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? .white : .secondary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background {
+                                    Capsule(style: .continuous)
+                                        .fill(isSelected ? BTScreenTheme.brandSapphire : Color.primary.opacity(0.05))
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Text(phoneScrollDirectionHint)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background {
+            RoundedRectangle(cornerRadius: BTScreenTheme.tileCornerRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        }
     }
 
     // MARK: - 3. Clean Software Update Card (No Nested ScrollView)
@@ -481,7 +543,7 @@ public struct SettingsView: View {
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                         spacing: 7
                     ) {
-                        toggleRow("自然滚动方向", isOn: $viewModel.settings.naturalScrolling)
+                        toggleRow("Windows 滚动与 Mac 相同", isOn: $viewModel.settings.naturalScrolling)
                         toggleRow("横向双指滚动", isOn: $viewModel.settings.enableHorizontalScroll)
                     }
                 }
