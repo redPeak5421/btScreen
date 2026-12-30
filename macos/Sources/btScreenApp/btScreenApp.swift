@@ -11,6 +11,7 @@ public final class BTScreenAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        viewModel?.bootstrap()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -35,9 +36,13 @@ public final class BTScreenAppDelegate: NSObject, NSApplicationDelegate {
 @main
 public struct BTScreenApp: App {
     @NSApplicationDelegateAdaptor(BTScreenAppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = AppViewModel()
+    @StateObject private var viewModel: AppViewModel
 
-    public init() {}
+    public init() {
+        let sharedViewModel = AppViewModel()
+        _viewModel = StateObject(wrappedValue: sharedViewModel)
+        appDelegate.viewModel = sharedViewModel
+    }
 
     public var body: some Scene {
         Window("btScreen", id: "dashboard") {

@@ -405,6 +405,7 @@ public struct ConnectionView: View {
                         entry: entry,
                         showSyncToggle: viewModel.deviceListEntries.count >= 2 && viewModel.settings.multiDeviceRoutingMode != .singlePrimary,
                         canSelectPrimary: viewModel.deviceListEntries.count >= 2 && !entry.isPrimary,
+                        onReconnect: { viewModel.reconnectSavedDevice(entry.id) },
                         onSelectPrimary: { viewModel.selectPrimaryDevice(entry.id) },
                         onToggleSync: { viewModel.toggleDeviceSync(entry.id) },
                         onRename: { newName in viewModel.renameDevice(entry.id, newAlias: newName) },
@@ -594,6 +595,7 @@ private struct DeviceListRowView: View {
     let entry: DeviceListEntry
     let showSyncToggle: Bool
     let canSelectPrimary: Bool
+    let onReconnect: () -> Void
     let onSelectPrimary: () -> Void
     let onToggleSync: () -> Void
     let onRename: (String) -> Void
@@ -704,7 +706,15 @@ private struct DeviceListRowView: View {
                         .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
                 }
 
+                if !entry.isConnected && entry.transportKind != .lan {
+                    Button("重连", action: onReconnect)
+                        .buttonStyle(TactilePillButtonStyle(variant: .secondary, compact: true))
+                }
+
                 Menu {
+                    if !entry.isConnected && entry.transportKind != .lan {
+                        Button("重新连接", action: onReconnect)
+                    }
                     Button("修改名称") {
                         draftName = entry.alias
                         isEditingName = true
