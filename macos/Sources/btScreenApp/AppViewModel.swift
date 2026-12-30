@@ -1304,6 +1304,12 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
+    private var savedBLEDeviceIDs: [String] {
+        settings.savedDevices
+            .map(\.id)
+            .filter { UUID(uuidString: $0) != nil }
+    }
+
     // MARK: - App Lifecycle
 
     public func bootstrap() {
@@ -1321,6 +1327,9 @@ public final class AppViewModel: ObservableObject {
 
         if settings.autoAdvertiseOnLaunch {
             startAdvertising()
+            if !isSimulatedMode && !savedBLEDeviceIDs.isEmpty {
+                bleTransport.reconnectSavedPeers(savedBLEDeviceIDs, reason: "启动后自动唤醒历史蓝牙设备")
+            }
         }
 
         if settings.enableWindowsLANServer {
@@ -1385,11 +1394,22 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func restartAdvertising() {
-        activeTransport.stopAdvertising()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
-            self?.startAdvertising()
+        if isSimulatedMode {
+            activeTransport.stopAdvertising()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                self?.startAdvertising()
+            }
+            return
         }
+
+        bleTransport.forceRestartAdvertisingAndRefreshGatt()
+        let blePeerIDs = savedBLEDeviceIDs
+        if !blePeerIDs.isEmpty && connectedPeers.isEmpty {
+            bleTransport.reconnectSavedPeers(blePeerIDs, reason: "手动刷新蓝牙连接")
+        }
+        lastStatusMessage = "已刷新蓝牙广播与服务状态，请在手机蓝牙设置中查看「\(hostBluetoothName)」"
+        appendLog(.bluetooth, "已手动刷新 BLE 蓝牙广播与 GATT 服务状态")
     }
 
     public func refreshBluetoothGattCache() {
@@ -2121,13 +2141,36 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func removeSavedDevice(_ deviceID: String) {
-        let removedAlias = settings.savedDevices.first(where: { $0.id == deviceID })?.alias ?? deviceID
+        let removedAlias = settings.savedDevices.first(where: { $0.id == deviceID })?.alias
+            ?? deviceListEntries.first(where: { $0.id == deviceID })?.alias
+            ?? deviceID
+        if isCapturing && resolvedPrimaryDeviceID == deviceID {
+            stopCapture(reason: .deviceDisconnected)
+        }
         settings.savedDevices.removeAll { $0.id == deviceID }
         if settings.primaryDeviceID == deviceID {
             settings.primaryDeviceID = connectedPeers.first(where: { $0.id != deviceID })?.id
                 ?? settings.savedDevices.first?.id
         }
-        appendLog(.bluetooth, "已从设备列表中移除：\(removedAlias)")
+        if !isSimulatedMode && UUID(uuidString: deviceID) != nil {
+            bleTransport.forgetPeer(deviceID)
+        }
+        lastStatusMessage = "已移除「\(removedAlias)」并重置蓝牙广播；若手机系统蓝牙「我的设备」中仍保留本机，请点 ⓘ「忽略此设备」后在底部重新连接"
+        appendLog(.bluetooth, "已移除设备「\(removedAlias)」并重置蓝牙广播状态")
+    }
+
+    public func reconnectSavedDevice(_ deviceID: String) {
+        if isSimulatedMode {
+            startAdvertising()
+            return
+        }
+        if !isAdvertising && !connectionState.isConnected {
+            startAdvertising()
+        }
+        let alias = settings.savedDevices.first(where: { $0.id == deviceID })?.alias ?? "历史设备"
+        bleTransport.reconnectSavedPeers([deviceID], reason: "手动重连设备")
+        lastStatusMessage = "正在唤醒连接「\(alias)」并刷新蓝牙服务（若手机侧曾取消配对，请在手机蓝牙中点 ⓘ 忽略后重连）"
+        appendLog(.bluetooth, "手动尝试唤醒重连历史蓝牙设备：\(alias)")
     }
 
     public func advertiseForAdditionalDevice() {
@@ -3535,6 +3578,23 @@ public final class AppViewModel: ObservableObject {
             }
         }
         lifecycleObservers.addWorkspace(screenSleepToken)
+
+        let wakeToken = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshPermissions()
+                self.refreshMacScrollDirection()
+                if !self.isSimulatedMode && (self.settings.autoAdvertiseOnLaunch || self.isAdvertising || self.connectionState.isConnected) {
+                    self.bleTransport.handleSystemWake(savedPeerIDs: self.savedBLEDeviceIDs)
+                    self.appendLog(.bluetooth, "系统唤醒：正在刷新蓝牙广播并尝试重连历史设备")
+                }
+            }
+        }
+        lifecycleObservers.addWorkspace(wakeToken)
 
         let activeToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,

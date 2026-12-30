@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CoreBluetooth
 import IOBluetooth
 import os
@@ -389,8 +390,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     // MARK: - Private State
 
     private static let descriptorSchemaDefaultsKey = "com.btscreen.hidDescriptor.v5.centrals"
+    private static let descriptorBootIDDefaultsKey = "com.btscreen.hidDescriptor.v5.bootID"
     private static let peerIdentityDefaultsKey = "com.btscreen.blePeerIdentity.v1"
     private static let localDeviceIDDefaultsKey = "com.btscreen.lan.localDeviceID.v1"
+    private static let fallbackProcessBootID = UUID().uuidString
     private static let earlyKeyboardLEDWindowSeconds: TimeInterval = 3.0
     private static let maxConcurrentCentrals = 4
     private let queue = DispatchQueue(label: "com.btscreen.ble.hid", qos: .userInteractive)
@@ -415,13 +418,24 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var manager: CBPeripheralManager?
     private var centralInspector: CBCentralManager?
     private var inspectedPeripherals: [UUID: CBPeripheral] = [:]
+    private var inspectionTimeoutItems: [UUID: DispatchWorkItem] = [:]
     private var pendingInspectionUUIDs: Set<UUID> = []
     private var inspectionEvidence: [UUID: PeerInspectionEvidence] = [:]
     private var resolvedPeerIdentities: [UUID: BLEPeerClassifier.Classification] = [:]
     private var cachedPeerIdentities: [String: CachedPeerIdentity]?
+
+    private var pendingReconnectUUIDs: Set<UUID> = []
+    private var reconnectPokePeripherals: [UUID: CBPeripheral] = [:]
+    private var reconnectTimeoutItems: [UUID: DispatchWorkItem] = [:]
+
     private var wantsAdvertising = false
     private var keepAdvertisingWhenConnected = true
     private var multiCentralAdvRestartArmed = false
+    private var advertisingGeneration: UInt64 = 0
+    private var advertisingRestartInFlight = false
+    private var suppressNextStartAdvertisingLog = false
+    private var lastGATTActivityAt: Date = .distantPast
+    private var watchdogTimer: DispatchSourceTimer?
     private var servicesInstalled = false
     private var installingServices = false
     private var bulkL2CAPPublished = false
@@ -432,6 +446,8 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     private var hidService: CBMutableService?
     private var bulkService: CBMutableService?
     private var serviceChangedDummy: CBMutableService?
+    private var serviceChangedPulseRemovalItem: DispatchWorkItem?
+    private var serviceChangedWorkItem: DispatchWorkItem?
     private var serviceChangedArmed = false
 
     private var batteryLevelChar: CBMutableCharacteristic?
@@ -478,12 +494,121 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
     // PnP ID: source USB-IF (0x02), pid.codes vendor 0x1209, product 0xB702, version 1.1
     private static let pnpValue = Data([0x02, 0x09, 0x12, 0x02, 0xB7, 0x01, 0x01])
 
-    // MARK: - Init
+    // MARK: - Init & Deinit
 
     public init(deviceName: String = "btScreen", hostDeviceID: UUID? = nil) {
         self._localName = Self.sanitizedLocalName(deviceName)
         self.hostDeviceID = hostDeviceID ?? Self.loadOrCreateHostDeviceID()
         super.init()
+        Self.invalidateDescriptorCacheIfRebooted()
+    }
+
+    deinit {
+        watchdogTimer?.setEventHandler {}
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        serviceChangedPulseRemovalItem?.cancel()
+        serviceChangedWorkItem?.cancel()
+        for (_, item) in inspectionTimeoutItems {
+            item.cancel()
+        }
+        for (_, item) in reconnectTimeoutItems {
+            item.cancel()
+        }
+    }
+
+    // MARK: - Static Reconnect / Discovery Helpers
+
+    public static func currentSystemBootIdentifier() -> String {
+        var bootTime = timeval()
+        var size = MemoryLayout<timeval>.size
+        let result = withUnsafeMutablePointer(to: &bootTime) { ptr in
+            sysctlbyname("kern.boottime", ptr, &size, nil, 0)
+        }
+        if result == 0, bootTime.tv_sec > 0 {
+            return String(bootTime.tv_sec)
+        }
+        return fallbackProcessBootID
+    }
+
+    @discardableResult
+    public static func invalidateDescriptorCacheIfRebooted(
+        defaults: UserDefaults = .standard,
+        currentBootID: String = currentSystemBootIdentifier()
+    ) -> Bool {
+        if defaults.string(forKey: descriptorBootIDDefaultsKey) != currentBootID {
+            defaults.removeObject(forKey: descriptorSchemaDefaultsKey)
+            defaults.set(currentBootID, forKey: descriptorBootIDDefaultsKey)
+            return true
+        }
+        return false
+    }
+
+    public static func extractValidBLEPeerUUIDs(
+        from ids: [String],
+        excluding active: Set<UUID> = []
+    ) -> [UUID] {
+        var seen = active
+        var result: [UUID] = []
+        result.reserveCapacity(ids.count)
+        for raw in ids {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let uuid = UUID(uuidString: trimmed) else { continue }
+            if seen.insert(uuid).inserted {
+                result.append(uuid)
+            }
+        }
+        return result
+    }
+
+    public static func computeStaleSubscriberUUIDs(
+        trackedReportSubscribers: [UUID: Set<UInt8>],
+        trackedBootMouse: Set<UUID>,
+        trackedBootKeyboard: Set<UUID>,
+        liveSubscribedCentralIDs: Set<UUID>,
+        connectedAt: [UUID: Date],
+        now: Date,
+        graceInterval: TimeInterval = 1.0
+    ) -> Set<UUID> {
+        var tracked = trackedBootMouse.union(trackedBootKeyboard)
+        for (uuid, reportIDs) in trackedReportSubscribers where !reportIDs.isEmpty {
+            tracked.insert(uuid)
+        }
+        var stale = Set<UUID>()
+        for uuid in tracked where !liveSubscribedCentralIDs.contains(uuid) {
+            let connectedTime = connectedAt[uuid] ?? .distantPast
+            if now.timeIntervalSince(connectedTime) >= graceInterval {
+                stale.insert(uuid)
+            }
+        }
+        return stale
+    }
+
+    public static func purgeCachedPeerMetadata(
+        for uuid: UUID,
+        defaults: UserDefaults = .standard
+    ) {
+        let target = uuid.uuidString
+
+        if let saved = defaults.stringArray(forKey: descriptorSchemaDefaultsKey) {
+            let filtered = saved.filter { $0.caseInsensitiveCompare(target) != .orderedSame }
+            if filtered.count != saved.count {
+                defaults.set(filtered, forKey: descriptorSchemaDefaultsKey)
+            }
+        }
+
+        if let data = defaults.data(forKey: peerIdentityDefaultsKey),
+           var rawDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let keysToRemove = rawDict.keys.filter { $0.caseInsensitiveCompare(target) == .orderedSame }
+            if !keysToRemove.isEmpty {
+                for key in keysToRemove {
+                    rawDict.removeValue(forKey: key)
+                }
+                if let encoded = try? JSONSerialization.data(withJSONObject: rawDict) {
+                    defaults.set(encoded, forKey: peerIdentityDefaultsKey)
+                }
+            }
+        }
     }
 
     private static func loadOrCreateHostDeviceID(in defaults: UserDefaults = .standard) -> UUID {
@@ -540,15 +665,105 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             guard let self else { return }
             self.wantsAdvertising = true
             self.keepAdvertisingWhenConnected = true
+            self.startWatchdogTimerIfNeeded()
             if let manager = self.manager, manager.state == .poweredOn, self.servicesInstalled {
-                if manager.isAdvertising {
-                    manager.stopAdvertising()
-                    self.setBLEAdvertisingFlag(false)
-                }
-                self.startAdvertisingIfReady()
-                self.emitLog("已开启多设备广播：可在另一台设备（iPhone / iPad / Windows）的蓝牙设置中连接本机。")
-            } else {
+                self.forceRestartAdvertising(
+                    delayMs: 120,
+                    logMessage: "已开启多设备广播：可在另一台设备（iPhone / iPad / Windows）的蓝牙设置中连接本机。"
+                )
+            } else if self.ensurePeripheralManagerInitialized() {
                 self.prepareAndAdvertise()
+            }
+        }
+    }
+
+    /// Proactively pokes previously paired BLE peers (bounded timeout) so bonded iOS/Windows hosts
+    /// re-attach after macOS reboot or wake without toggling Bluetooth off/on.
+    public func reconnectSavedPeers(_ peerIDs: [String], reason: String = "自动重连历史设备") {
+        queue.async { [weak self] in
+            self?.reconnectSavedPeersOnQueue(peerIDs, reason: reason)
+        }
+    }
+
+    /// Purges all local cached metadata and active session state for a deleted BLE peer,
+    /// pulses GATT Service Changed, and hard-restarts BLE advertising for clean re-discovery.
+    public func forgetPeer(_ deviceID: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let uuid = UUID(uuidString: deviceID) {
+                Self.purgeCachedPeerMetadata(for: uuid)
+                if var cache = self.cachedPeerIdentities {
+                    for key in cache.keys where key.caseInsensitiveCompare(uuid.uuidString) == .orderedSame {
+                        cache.removeValue(forKey: key)
+                    }
+                    self.cachedPeerIdentities = cache
+                }
+                if let central = self.centrals[uuid] {
+                    self.sendZeroReleaseToCentral(central, releaseKeyboard: true, releasePointer: true)
+                }
+                self.evictPeerSessionState(for: uuid, clearPendingReconnect: true)
+                self.updateSubscribedChannels()
+            }
+
+            self.wantsAdvertising = true
+            self.startWatchdogTimerIfNeeded()
+            if !self.isAnyHostConnected {
+                self.cancelPendingServiceChangedCheck()
+                self.transition(.advertising)
+            }
+            if let manager = self.manager, manager.state == .poweredOn, self.servicesInstalled {
+                self.pulseServiceChangedMarker()
+                self.forceRestartAdvertising(
+                    delayMs: 180,
+                    logMessage: "已重置蓝牙广播，可在手机蓝牙中重新搜索并连接本机"
+                )
+            } else if self.ensurePeripheralManagerInitialized() {
+                self.prepareAndAdvertise()
+            }
+        }
+    }
+
+    /// Prunes ghost subscribers, pulses GATT Service Changed when idle, and hard-restarts advertising.
+    public func forceRestartAdvertisingAndRefreshGatt() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wantsAdvertising = true
+            self.startWatchdogTimerIfNeeded()
+            self.pruneStaleSubscribers()
+            if self.servicesInstalled, self.manager?.state == .poweredOn {
+                if self.activePeerUUIDs().isEmpty {
+                    self.pulseServiceChangedMarker()
+                }
+                self.forceRestartAdvertising(
+                    delayMs: 180,
+                    logMessage: "已强制刷新 BLE 蓝牙广播与服务状态"
+                )
+            } else if self.ensurePeripheralManagerInitialized() {
+                self.prepareAndAdvertise()
+            }
+        }
+    }
+
+    /// Recovers BLE advertising, GATT freshness, and saved peers after macOS wakes from sleep.
+    public func handleSystemWake(savedPeerIDs: [String]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pruneStaleSubscribers()
+            if self.wantsAdvertising {
+                self.startWatchdogTimerIfNeeded()
+            }
+            if self.manager?.state == .poweredOn {
+                if self.servicesInstalled {
+                    if self.activePeerUUIDs().isEmpty {
+                        self.pulseServiceChangedMarker()
+                        self.forceRestartAdvertising(delayMs: 180, logMessage: nil)
+                    }
+                } else if self.wantsAdvertising {
+                    self.prepareAndAdvertise()
+                }
+            }
+            if !savedPeerIDs.isEmpty {
+                self.reconnectSavedPeersOnQueue(savedPeerIDs, reason: "系统唤醒自动重连历史设备")
             }
         }
     }
@@ -599,16 +814,10 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         queue.async { [weak self] in
             guard let self else { return }
             self.wantsAdvertising = true
-            if self.manager == nil {
-                self.emitLog("正在初始化 BLE HID 外设（CoreBluetooth）...")
-                self.manager = CBPeripheralManager(
-                    delegate: self,
-                    queue: self.queue,
-                    options: [CBPeripheralManagerOptionShowPowerAlertKey: true]
-                )
-                return
+            self.startWatchdogTimerIfNeeded()
+            if self.ensurePeripheralManagerInitialized() {
+                self.prepareAndAdvertise()
             }
-            self.prepareAndAdvertise()
         }
     }
 
@@ -616,6 +825,28 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         queue.async { [weak self] in
             guard let self else { return }
             self.wantsAdvertising = false
+            self.advertisingGeneration &+= 1
+            self.advertisingRestartInFlight = false
+            self.suppressNextStartAdvertisingLog = false
+            self.stopWatchdogTimer()
+            self.pendingReconnectUUIDs.removeAll()
+            for uuid in Array(self.reconnectPokePeripherals.keys) {
+                self.cancelReconnectPoke(for: uuid, restartAdvIfIdle: false)
+            }
+            for (_, item) in self.reconnectTimeoutItems {
+                item.cancel()
+            }
+            self.reconnectTimeoutItems.removeAll()
+            if !self.isAnyHostConnected {
+                self.pendingInspectionUUIDs.removeAll()
+                for uuid in Array(self.inspectedPeripherals.keys) {
+                    self.finishPeripheralInspection(for: uuid)
+                }
+                for (_, item) in self.inspectionTimeoutItems {
+                    item.cancel()
+                }
+                self.inspectionTimeoutItems.removeAll()
+            }
             self.manager?.stopAdvertising()
             self.setBLEAdvertisingFlag(false)
             if !self.isAnyHostConnected {
@@ -648,36 +879,12 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         releaseAll()
         queue.async { [weak self] in
             guard let self else { return }
-            self.centrals.removeAll()
-            self.connectedOrder.removeAll()
-            self.connectedAtByCentral.removeAll()
-            self.subscriptions.removeAll()
-            self.reportSubscribers.removeAll()
-            self.bootMouseSubscribers.removeAll()
-            self.bootKeyboardSubscribers.removeAll()
-            self.protocolModeByCentral.removeAll()
-            self.reportMapReadCentralsThisSession.removeAll()
-            self.pendingNotifications.removeAll()
-            self.bulkEngine.removeAllCentrals()
-            let sessionsToClose: [BLEL2CAPStreamSession] = self.withLock {
-                let sessions = Array(self._l2capSessions.values)
-                self._l2capSessions.removeAll()
-                return sessions
-            }
-            for session in sessionsToClose {
-                session.close()
-            }
-            self.serviceChangedArmed = false
-            self.pendingInspectionUUIDs.removeAll()
-            self.inspectionEvidence.removeAll()
-            self.resolvedPeerIdentities.removeAll()
-            for (_, inspected) in self.inspectedPeripherals {
-                inspected.delegate = nil
-                self.centralInspector?.cancelPeripheralConnection(inspected)
-            }
-            self.inspectedPeripherals.removeAll()
-            self.updateSubscribedChannels()
+            self.pendingReconnectUUIDs.removeAll()
+            self.resetTransientSessionState(clearServices: false)
             self.transition(self.wantsAdvertising ? .advertising : .idle)
+            if self.wantsAdvertising {
+                self.forceRestartAdvertising(delayMs: 160)
+            }
             self.emitLog("已停止向已连接设备发送 HID 报文（如需彻底断开，请在对应设备的蓝牙设置中断开）。")
         }
     }
@@ -1212,24 +1419,79 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         }
     }
 
+    private func cancelPendingServiceChangedCheck() {
+        serviceChangedWorkItem?.cancel()
+        serviceChangedWorkItem = nil
+        serviceChangedArmed = false
+    }
+
     private func scheduleServiceChangedIfNeeded() {
         guard !serviceChangedArmed else { return }
         // Never disrupt an active multi-device session when 2+ devices are already connected.
         guard centrals.count <= 1 else { return }
         serviceChangedArmed = true
-        queue.asyncAfter(deadline: .now() + .milliseconds(3800)) { [weak self] in
-            guard let self, self.centrals.count <= 1 else { return }
-            // Never tear down 0x1812 if a connected central has already read Report Map (0x2A4B)
-            // during this connection window (Windows HidBthLE.sys PnP enumeration takes 1.5s-3.5s).
-            if !self.reportMapReadCentralsThisSession.isEmpty {
+        serviceChangedWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.serviceChangedWorkItem = nil
+            self.pruneStaleSubscribers()
+            guard self.centrals.count <= 1 else { return }
+            let activeUUIDs = self.activePeerUUIDs()
+            guard !activeUUIDs.isEmpty else {
+                self.cancelPendingServiceChangedCheck()
                 return
             }
             let channels = self.subscribedChannels
-            let fresh = self.isDescriptorFresh
-            if !channels.mouse || !fresh {
+            // Never tear down 0x1812 on a working connection where both mouse & keyboard are already subscribed.
+            if channels.mouse && channels.keyboard {
+                for uuid in activeUUIDs {
+                    self.markCentralReadCurrentDescriptor(uuid)
+                }
+                return
+            }
+            // Never tear down 0x1812 if a connected central has already read Report Map (0x2A4B)
+            // during this connection window (Windows HidBthLE.sys PnP enumeration takes 1.5s-3.5s).
+            if !channels.mouse && self.reportMapReadCentralsThisSession.isEmpty {
                 self.cycleServiceChanged(reason: "检测到历史蓝牙缓存未读取最新描述表，自动触发 GATT Service Changed 刷新")
             }
         }
+        serviceChangedWorkItem = item
+        queue.asyncAfter(deadline: .now() + .milliseconds(3800), execute: item)
+    }
+
+    /// Pulses a lightweight temporary primary GATT service and removes it 200ms later
+    /// without touching `0x1812` HID, causing `bluetoothd` to increment its Database Hash (`0x2B2A`)
+    /// and queue `0x2A05` Service Changed for bonded hosts after macOS reboot/wake.
+    private func pulseServiceChangedMarker() {
+        guard let manager, manager.state == .poweredOn, servicesInstalled else { return }
+        serviceChangedPulseRemovalItem?.cancel()
+        serviceChangedPulseRemovalItem = nil
+
+        if let existing = serviceChangedDummy {
+            manager.remove(existing)
+        }
+        let dummy = CBMutableService(type: CBUUID(nsuuid: UUID()), primary: true)
+        dummy.characteristics = [
+            CBMutableCharacteristic(
+                type: CBUUID(nsuuid: UUID()),
+                properties: [.read, .notifyEncryptionRequired],
+                value: nil,
+                permissions: .readEncryptionRequired
+            )
+        ]
+        serviceChangedDummy = dummy
+        manager.add(dummy)
+
+        let item = DispatchWorkItem { [weak self, weak dummy] in
+            guard let self, let dummy, self.serviceChangedDummy === dummy else { return }
+            self.serviceChangedPulseRemovalItem = nil
+            if let manager = self.manager, manager.state == .poweredOn {
+                manager.remove(dummy)
+                self.serviceChangedDummy = nil
+            }
+        }
+        serviceChangedPulseRemovalItem = item
+        queue.asyncAfter(deadline: .now() + .milliseconds(200), execute: item)
     }
 
     private func cycleServiceChanged(reason: String) {
@@ -1247,28 +1509,13 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             hidService = rebuiltHid
             manager.add(rebuiltHid)
         }
-        if let existing = serviceChangedDummy {
-            manager.remove(existing)
-            manager.add(existing)
-        } else {
-            let dummy = CBMutableService(type: CBUUID(nsuuid: UUID()), primary: true)
-            dummy.characteristics = [
-                CBMutableCharacteristic(
-                    type: CBUUID(nsuuid: UUID()),
-                    properties: [.read, .notifyEncryptionRequired],
-                    value: nil,
-                    permissions: .readEncryptionRequired
-                )
-            ]
-            serviceChangedDummy = dummy
-            manager.add(dummy)
-        }
+        pulseServiceChangedMarker()
         emitLog(reason)
     }
 
     private func hasCentralReadCurrentDescriptor(_ uuid: UUID) -> Bool {
         let saved = UserDefaults.standard.stringArray(forKey: Self.descriptorSchemaDefaultsKey) ?? []
-        return saved.contains(uuid.uuidString)
+        return saved.contains { $0.caseInsensitiveCompare(uuid.uuidString) == .orderedSame }
     }
 
     private func markCentralReadCurrentDescriptor(_ uuid: UUID) {
@@ -1278,7 +1525,380 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         updateSubscribedChannels()
     }
 
-    // MARK: - GATT construction
+    // MARK: - GATT construction, Watchdog & Reconnect Lifecycle (Runs on self.queue)
+
+    @discardableResult
+    private func ensurePeripheralManagerInitialized() -> Bool {
+        if manager != nil {
+            return true
+        }
+        emitLog("正在初始化 BLE HID 外设（CoreBluetooth）...")
+        manager = CBPeripheralManager(
+            delegate: self,
+            queue: self.queue,
+            options: [CBPeripheralManagerOptionShowPowerAlertKey: true]
+        )
+        return false
+    }
+
+    private func startWatchdogTimerIfNeeded() {
+        guard watchdogTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(20), repeating: .seconds(20), leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.pruneStaleSubscribers()
+            if self.wantsAdvertising,
+               self.servicesInstalled,
+               self.manager?.state == .poweredOn,
+               self.activePeerUUIDs().isEmpty,
+               self.reconnectPokePeripherals.isEmpty,
+               Date().timeIntervalSince(self.lastGATTActivityAt) >= 12.0 {
+                self.forceRestartAdvertising(delayMs: 90, logMessage: nil, silent: true)
+            }
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopWatchdogTimer() {
+        watchdogTimer?.setEventHandler {}
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+    }
+
+    private func forceRestartAdvertising(
+        delayMs: Int = 160,
+        logMessage: String? = nil,
+        silent: Bool = false
+    ) {
+        advertisingGeneration &+= 1
+        let gen = advertisingGeneration
+        guard let manager, manager.state == .poweredOn, servicesInstalled, wantsAdvertising else {
+            advertisingRestartInFlight = false
+            return
+        }
+        manager.stopAdvertising()
+        setBLEAdvertisingFlag(false)
+        advertisingRestartInFlight = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(max(1, delayMs))) { [weak self] in
+            guard let self, self.advertisingGeneration == gen else { return }
+            self.advertisingRestartInFlight = false
+            guard let manager = self.manager,
+                  manager.state == .poweredOn,
+                  self.servicesInstalled,
+                  self.wantsAdvertising
+            else { return }
+            let count = self.activePeerUUIDs().count
+            guard count == 0 || (self.keepAdvertisingWhenConnected && count < Self.maxConcurrentCentrals) else { return }
+            self.suppressNextStartAdvertisingLog = silent
+            manager.startAdvertising([
+                CBAdvertisementDataLocalNameKey: self.advertisedLocalName,
+                CBAdvertisementDataServiceUUIDsKey: Self.advertisedServiceUUIDs
+            ])
+            if let logMessage {
+                self.emitLog(logMessage)
+            }
+        }
+    }
+
+    private func evictPeerSessionState(for uuid: UUID, clearPendingReconnect: Bool) {
+        finishPeripheralInspection(for: uuid)
+        cancelReconnectPoke(for: uuid, restartAdvIfIdle: false)
+        pendingInspectionUUIDs.remove(uuid)
+        if clearPendingReconnect {
+            pendingReconnectUUIDs.remove(uuid)
+        }
+        inspectionEvidence.removeValue(forKey: uuid)
+        resolvedPeerIdentities.removeValue(forKey: uuid)
+        centrals.removeValue(forKey: uuid)
+        connectedOrder.removeAll { $0 == uuid }
+        connectedAtByCentral.removeValue(forKey: uuid)
+        subscriptions.removeValue(forKey: uuid)
+        reportSubscribers.removeValue(forKey: uuid)
+        bootMouseSubscribers.remove(uuid)
+        bootKeyboardSubscribers.remove(uuid)
+        protocolModeByCentral.removeValue(forKey: uuid)
+        reportMapReadCentralsThisSession.remove(uuid)
+        pendingNotifications.removeAll { $0.targetCentral.identifier == uuid }
+        bulkEngine.removeCentral(uuid.uuidString)
+        let closedSession: BLEL2CAPStreamSession? = withLock {
+            _l2capSessions.removeValue(forKey: uuid.uuidString.uppercased())
+        }
+        closedSession?.close()
+    }
+
+    private func pruneStaleSubscribers() {
+        var liveIDs = Set<UUID>()
+        for (key, char) in reportChars where key.type == 1 {
+            for central in subscribedCentrals(for: char) {
+                liveIDs.insert(central.identifier)
+            }
+        }
+        if let bootMouseInputChar {
+            for central in subscribedCentrals(for: bootMouseInputChar) {
+                liveIDs.insert(central.identifier)
+            }
+        }
+        if let bootKeyboardInputChar {
+            for central in subscribedCentrals(for: bootKeyboardInputChar) {
+                liveIDs.insert(central.identifier)
+            }
+        }
+
+        let staleUUIDs = Self.computeStaleSubscriberUUIDs(
+            trackedReportSubscribers: reportSubscribers,
+            trackedBootMouse: bootMouseSubscribers,
+            trackedBootKeyboard: bootKeyboardSubscribers,
+            liveSubscribedCentralIDs: liveIDs,
+            connectedAt: connectedAtByCentral,
+            now: Date(),
+            graceInterval: 1.0
+        )
+        guard !staleUUIDs.isEmpty else { return }
+
+        let hadActivePeers = !activePeerUUIDs().isEmpty
+        for uuid in staleUUIDs {
+            evictPeerSessionState(for: uuid, clearPendingReconnect: false)
+        }
+        updateSubscribedChannels()
+
+        if activePeerUUIDs().isEmpty {
+            pendingNotifications.removeAll()
+            cancelPendingServiceChangedCheck()
+            if hadActivePeers {
+                emitLog("检测到已失效的 BLE 订阅会话，已自动清理并重置广播。")
+            }
+            if wantsAdvertising {
+                transition(.advertising)
+                forceRestartAdvertising(delayMs: 120)
+            } else {
+                transition(.idle)
+            }
+        }
+    }
+
+    private func resetTransientSessionState(clearServices: Bool) {
+        advertisingGeneration &+= 1
+        advertisingRestartInFlight = false
+        suppressNextStartAdvertisingLog = false
+
+        serviceChangedPulseRemovalItem?.cancel()
+        serviceChangedPulseRemovalItem = nil
+        if !clearServices,
+           let dummy = serviceChangedDummy,
+           let manager,
+           manager.state == .poweredOn {
+            manager.remove(dummy)
+            serviceChangedDummy = nil
+        }
+
+        for (_, item) in inspectionTimeoutItems {
+            item.cancel()
+        }
+        inspectionTimeoutItems.removeAll()
+
+        for (_, item) in reconnectTimeoutItems {
+            item.cancel()
+        }
+        reconnectTimeoutItems.removeAll()
+
+        var peripheralsToCancel: [ObjectIdentifier: CBPeripheral] = [:]
+        for (_, peripheral) in inspectedPeripherals {
+            peripheralsToCancel[ObjectIdentifier(peripheral)] = peripheral
+        }
+        for (_, peripheral) in reconnectPokePeripherals {
+            peripheralsToCancel[ObjectIdentifier(peripheral)] = peripheral
+        }
+        inspectedPeripherals.removeAll()
+        reconnectPokePeripherals.removeAll()
+        for peripheral in peripheralsToCancel.values {
+            peripheral.delegate = nil
+            centralInspector?.cancelPeripheralConnection(peripheral)
+        }
+
+        centrals.removeAll()
+        connectedOrder.removeAll()
+        connectedAtByCentral.removeAll()
+        subscriptions.removeAll()
+        reportSubscribers.removeAll()
+        bootMouseSubscribers.removeAll()
+        bootKeyboardSubscribers.removeAll()
+        protocolModeByCentral.removeAll()
+        reportMapReadCentralsThisSession.removeAll()
+        pendingNotifications.removeAll()
+        bulkEngine.removeAllCentrals()
+        resetBulkL2CAPState()
+        cancelPendingServiceChangedCheck()
+        pendingInspectionUUIDs.removeAll()
+        inspectionEvidence.removeAll()
+        resolvedPeerIdentities.removeAll()
+
+        if clearServices {
+            servicesInstalled = false
+            installingServices = false
+            batteryService = nil
+            deviceInfoService = nil
+            hidService = nil
+            bulkService = nil
+            serviceChangedDummy = nil
+            batteryLevelChar = nil
+            bootMouseInputChar = nil
+            bootKeyboardInputChar = nil
+            bootKeyboardOutputChar = nil
+            reportChars.removeAll()
+            bulkCapabilityPSMChar = nil
+            bulkDownlinkChar = nil
+            bulkUplinkChar = nil
+            bulkFlowControlChar = nil
+        }
+
+        updateSubscribedChannels()
+    }
+
+    private func handleServicesInstalled() {
+        let transitionedToInstalled = !servicesInstalled
+        servicesInstalled = true
+        installingServices = false
+        var didPulse = false
+        if transitionedToInstalled, activePeerUUIDs().isEmpty {
+            pulseServiceChangedMarker()
+            didPulse = true
+        }
+        startAdvertisingIfReady()
+        if wantsAdvertising, !pendingReconnectUUIDs.isEmpty {
+            let delayMs = didPulse ? 350 : 100
+            queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                self?.drainPendingReconnects(reason: "蓝牙服务就绪后自动重连历史设备")
+            }
+        }
+    }
+
+    private func reconnectSavedPeersOnQueue(_ peerIDs: [String], reason: String) {
+        let uuids = Self.extractValidBLEPeerUUIDs(from: peerIDs, excluding: Set(activePeerUUIDs()))
+        guard !uuids.isEmpty else { return }
+
+        wantsAdvertising = true
+        startWatchdogTimerIfNeeded()
+
+        if !ensurePeripheralManagerInitialized() {
+            pendingReconnectUUIDs.formUnion(uuids)
+            return
+        }
+
+        guard let manager, manager.state == .poweredOn, servicesInstalled else {
+            pendingReconnectUUIDs.formUnion(uuids)
+            if self.manager?.state == .poweredOn {
+                prepareAndAdvertise()
+            }
+            return
+        }
+
+        if serviceChangedPulseRemovalItem != nil || advertisingRestartInFlight {
+            pendingReconnectUUIDs.formUnion(uuids)
+            queue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
+                self?.drainPendingReconnects(reason: reason)
+            }
+            return
+        }
+
+        performReconnectPoke(for: uuids, reason: reason)
+    }
+
+    private func drainPendingReconnects(reason: String) {
+        guard wantsAdvertising,
+              !pendingReconnectUUIDs.isEmpty,
+              let manager,
+              manager.state == .poweredOn,
+              servicesInstalled
+        else { return }
+
+        if serviceChangedPulseRemovalItem != nil || advertisingRestartInFlight {
+            queue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
+                self?.drainPendingReconnects(reason: reason)
+            }
+            return
+        }
+
+        let queued = Array(pendingReconnectUUIDs)
+        pendingReconnectUUIDs.removeAll()
+        performReconnectPoke(for: queued, reason: reason)
+    }
+
+    private func performReconnectPoke(for uuids: [UUID], reason: String) {
+        let activeSet = Set(activePeerUUIDs())
+        let targets = uuids.filter { !activeSet.contains($0) }
+        guard !targets.isEmpty else { return }
+
+        let inspector = ensureCentralInspector()
+        guard inspector.state == .poweredOn else {
+            pendingReconnectUUIDs.formUnion(targets)
+            return
+        }
+
+        let targetSet = Set(targets)
+        var matchedByUUID: [UUID: CBPeripheral] = [:]
+        var matchedOrder: [UUID] = []
+
+        for peripheral in inspector.retrievePeripherals(withIdentifiers: targets) {
+            let id = peripheral.identifier
+            guard targetSet.contains(id), matchedByUUID[id] == nil else { continue }
+            matchedByUUID[id] = peripheral
+            matchedOrder.append(id)
+        }
+
+        let connectedCandidates = inspector.retrieveConnectedPeripherals(withServices: [
+            UUIDs.ancsService,
+            UUIDs.amsService,
+            UUIDs.inspectGenericAccessService,
+            UUIDs.inspectDeviceInfoService
+        ])
+        for peripheral in connectedCandidates {
+            let id = peripheral.identifier
+            guard targetSet.contains(id), matchedByUUID[id] == nil else { continue }
+            matchedByUUID[id] = peripheral
+            matchedOrder.append(id)
+        }
+
+        var startedCount = 0
+        for uuid in matchedOrder {
+            guard reconnectPokePeripherals[uuid] == nil,
+                  let peripheral = matchedByUUID[uuid]
+            else { continue }
+            reconnectPokePeripherals[uuid] = peripheral
+            peripheral.delegate = self
+
+            reconnectTimeoutItems[uuid]?.cancel()
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                self?.cancelReconnectPoke(for: uuid, restartAdvIfIdle: true)
+            }
+            reconnectTimeoutItems[uuid] = timeoutItem
+            queue.asyncAfter(deadline: .now() + .milliseconds(4000), execute: timeoutItem)
+
+            inspector.connect(peripheral, options: nil)
+            startedCount += 1
+        }
+
+        if startedCount > 0 {
+            emitLog("正在主动唤醒 \(startedCount) 台历史蓝牙设备（\(reason)）...")
+        }
+    }
+
+    private func cancelReconnectPoke(for uuid: UUID, restartAdvIfIdle: Bool) {
+        reconnectTimeoutItems.removeValue(forKey: uuid)?.cancel()
+        if let peripheral = reconnectPokePeripherals.removeValue(forKey: uuid) {
+            if inspectedPeripherals[uuid] !== peripheral {
+                peripheral.delegate = nil
+                centralInspector?.cancelPeripheralConnection(peripheral)
+            }
+        }
+        if restartAdvIfIdle,
+           reconnectPokePeripherals.isEmpty,
+           activePeerUUIDs().isEmpty,
+           wantsAdvertising {
+            forceRestartAdvertising(delayMs: 120)
+        }
+    }
 
     private func prepareAndAdvertise() {
         guard let manager, manager.state == .poweredOn else { return }
@@ -1625,6 +2245,11 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
         // 1. Instant 0ms restore from UserDefaults cache if previously identified.
         restoreCachedPeerIdentityIfNeeded(for: centralID)
 
+        if resolvedPeerIdentities[centralID]?.isConfident == true,
+           resolvedPeerIdentities[centralID]?.cleanDisplayName != nil {
+            return
+        }
+
         // 2. Refresh bonded IOBluetoothDevice major-class hints once per connection session.
         if inspectionEvidence[centralID] == nil {
             let bonded = Self.fetchBondedBluetoothNames()
@@ -1663,9 +2288,32 @@ public final class BLEHIDPeripheralTransport: NSObject, HIDTransport {
             reclassifyPeer(centralID, notifyUpdates: notifyUpdates)
         }
 
+        if resolvedPeerIdentities[centralID]?.isConfident == true,
+           resolvedPeerIdentities[centralID]?.cleanDisplayName != nil {
+            return
+        }
+
         peripheral.delegate = self
         inspectedPeripherals[centralID] = peripheral
+
+        inspectionTimeoutItems[centralID]?.cancel()
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.finishPeripheralInspection(for: centralID)
+        }
+        inspectionTimeoutItems[centralID] = timeoutItem
+        queue.asyncAfter(deadline: .now() + .milliseconds(2500), execute: timeoutItem)
+
         inspector.connect(peripheral, options: nil)
+    }
+
+    private func finishPeripheralInspection(for uuid: UUID) {
+        inspectionTimeoutItems.removeValue(forKey: uuid)?.cancel()
+        if let peripheral = inspectedPeripherals.removeValue(forKey: uuid) {
+            if reconnectPokePeripherals[uuid] !== peripheral {
+                peripheral.delegate = nil
+                centralInspector?.cancelPeripheralConnection(peripheral)
+            }
+        }
     }
 
     private func recordPossibleEarlyKeyboardLEDWrite(for centralID: UUID) {
@@ -1831,20 +2479,45 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         switch peripheral.state {
         case .poweredOn:
             emitLog("CoreBluetooth 已就绪，开始注册蓝牙键鼠服务。")
+            if let leftoverDummy = serviceChangedDummy {
+                peripheral.remove(leftoverDummy)
+                serviceChangedDummy = nil
+            }
             publishBulkL2CAPChannelIfNeeded(on: peripheral)
-            if wantsAdvertising { prepareAndAdvertise() }
+            if wantsAdvertising {
+                startWatchdogTimerIfNeeded()
+                if servicesInstalled {
+                    _ = ensureCentralInspector()
+                    if activePeerUUIDs().isEmpty {
+                        pulseServiceChangedMarker()
+                    }
+                    forceRestartAdvertising(delayMs: 120)
+                    if !pendingReconnectUUIDs.isEmpty {
+                        queue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
+                            self?.drainPendingReconnects(reason: "蓝牙重新就绪后自动重连历史设备")
+                        }
+                    }
+                } else {
+                    prepareAndAdvertise()
+                }
+            }
         case .poweredOff:
-            resetBulkL2CAPState()
+            resetTransientSessionState(clearServices: false)
             setBLEAdvertisingFlag(false)
             transition(.error(message: "电脑蓝牙已关闭，请在屏幕右上角控制中心打开蓝牙。"))
             emitLog("电脑蓝牙已关闭。")
+        case .resetting:
+            resetTransientSessionState(clearServices: true)
+            setBLEAdvertisingFlag(false)
+            transition(wantsAdvertising ? .advertising : .idle)
+            emitLog("系统蓝牙服务正在重置，就绪后将自动重建 HID 服务与广播。")
         case .unauthorized:
-            resetBulkL2CAPState()
+            resetTransientSessionState(clearServices: false)
             setBLEAdvertisingFlag(false)
             transition(.error(message: "尚未获得蓝牙权限，请在「系统设置 › 隐私与安全性 › 蓝牙」中开启 btScreen。"))
             emitLog("蓝牙权限未授权。")
         case .unsupported:
-            resetBulkL2CAPState()
+            resetTransientSessionState(clearServices: false)
             setBLEAdvertisingFlag(false)
             transition(.error(message: "当前电脑硬件不支持低功耗蓝牙外设模式。"))
         default:
@@ -1854,11 +2527,16 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         if let error {
+            if let dummy = serviceChangedDummy, service.uuid == dummy.uuid {
+                serviceChangedDummy = nil
+                serviceChangedPulseRemovalItem?.cancel()
+                serviceChangedPulseRemovalItem = nil
+                emitLog("刷新 GATT Service Changed 临时标记失败（已忽略）：\(error.localizedDescription)")
+                return
+            }
             if service.uuid == BLEBulkServiceUUIDs.service {
-                servicesInstalled = true
-                installingServices = false
                 emitLog("注册 BLE Bulk 数据通道服务失败（保留纯 HID 模式）：\(error.localizedDescription)")
-                startAdvertisingIfReady()
+                handleServicesInstalled()
                 return
             }
             installingServices = false
@@ -1883,10 +2561,8 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
                 peripheral.add(bulk)
             }
         case BLEBulkServiceUUIDs.service:
-            servicesInstalled = true
-            installingServices = false
             emitLog("BLE Bulk 高速数据通道服务（B75C0001）注册成功。")
-            startAdvertisingIfReady()
+            handleServicesInstalled()
         default:
             break
         }
@@ -1969,6 +2645,8 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
     }
 
     public func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        let suppressLog = suppressNextStartAdvertisingLog
+        suppressNextStartAdvertisingLog = false
         if let error {
             setBLEAdvertisingFlag(false)
             emitLog("BLE 广播启动失败：\(error.localizedDescription)")
@@ -1980,7 +2658,9 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         setBLEAdvertisingFlag(true)
         if !isAnyHostConnected {
             transition(.advertising)
-            emitLog("正在广播 BLE 虚拟鼠标与键盘，请在 iPhone/iPad 或 Windows 蓝牙设置中点击本机电脑名完成配对。")
+            if !suppressLog {
+                emitLog("正在广播 BLE 虚拟鼠标与键盘，请在 iPhone/iPad 或 Windows 蓝牙设置中点击本机电脑名完成配对。")
+            }
         }
     }
 
@@ -1989,6 +2669,11 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         central: CBCentral,
         didSubscribeTo characteristic: CBCharacteristic
     ) {
+        lastGATTActivityAt = Date()
+        if reconnectPokePeripherals[central.identifier] != nil {
+            cancelReconnectPoke(for: central.identifier, restartAdvIfIdle: false)
+        }
+
         if characteristic.uuid == BLEBulkServiceUUIDs.bulkDownlink
             || characteristic.uuid == BLEBulkServiceUUIDs.flowControl {
             centrals[central.identifier] = central
@@ -2115,10 +2800,8 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
             pendingInspectionUUIDs.remove(central.identifier)
             inspectionEvidence.removeValue(forKey: central.identifier)
             resolvedPeerIdentities.removeValue(forKey: central.identifier)
-            if let inspected = inspectedPeripherals.removeValue(forKey: central.identifier) {
-                inspected.delegate = nil
-                centralInspector?.cancelPeripheralConnection(inspected)
-            }
+            finishPeripheralInspection(for: central.identifier)
+            cancelReconnectPoke(for: central.identifier, restartAdvIfIdle: false)
         }
 
         if subscriptions[central.identifier]?.isEmpty == true {
@@ -2129,10 +2812,12 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
         updateSubscribedChannels()
         if !isAnyHostConnected {
             pendingNotifications.removeAll()
-            serviceChangedArmed = false
+            cancelPendingServiceChangedCheck()
             transition(wantsAdvertising ? .advertising : .idle)
             emitLog("全部设备已断开 BLE 键鼠连接，重新等待连接。")
-            startAdvertisingIfReady()
+            if wantsAdvertising {
+                forceRestartAdvertising(delayMs: 120)
+            }
         } else if keepAdvertisingWhenConnected, wantsAdvertising {
             scheduleMultiCentralAdvertisingRestart()
         }
@@ -2143,6 +2828,7 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        lastGATTActivityAt = Date()
         if request.characteristic.uuid == BLEBulkServiceUUIDs.capabilityPSM {
             centrals[request.central.identifier] = request.central
             bulkEngine.updateMaxPayload(
@@ -2203,6 +2889,7 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        lastGATTActivityAt = Date()
         for request in requests {
             guard let value = request.value, !value.isEmpty else { continue }
             switch request.characteristic.uuid {
@@ -2261,36 +2948,87 @@ extension BLEHIDPeripheralTransport: CBPeripheralManagerDelegate {
 extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central.state == .poweredOn, !pendingInspectionUUIDs.isEmpty else { return }
-        let queued = pendingInspectionUUIDs
-        pendingInspectionUUIDs.removeAll()
-        let activeSet = Set(activePeerUUIDs())
-        for uuid in queued where activeSet.contains(uuid) {
-            beginPeripheralInspection(for: uuid, using: central, notifyUpdates: true)
+        guard central.state == .poweredOn else { return }
+
+        if !pendingInspectionUUIDs.isEmpty {
+            let queued = pendingInspectionUUIDs
+            pendingInspectionUUIDs.removeAll()
+            let activeSet = Set(activePeerUUIDs())
+            for uuid in queued where activeSet.contains(uuid) {
+                beginPeripheralInspection(for: uuid, using: central, notifyUpdates: true)
+            }
+        }
+
+        if wantsAdvertising,
+           !pendingReconnectUUIDs.isEmpty,
+           let manager,
+           manager.state == .poweredOn,
+           servicesInstalled {
+            if serviceChangedPulseRemovalItem != nil || advertisingRestartInFlight {
+                queue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
+                    self?.drainPendingReconnects(reason: "蓝牙服务就绪后自动重连历史设备")
+                }
+            } else {
+                drainPendingReconnects(reason: "蓝牙中心管理器就绪后自动重连历史设备")
+            }
         }
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let uuid = peripheral.identifier
-        guard inspectedPeripherals[uuid] === peripheral else { return }
-
-        if let name = peripheral.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = name
-            reclassifyPeer(uuid, notifyUpdates: true)
+        let isInspecting = (inspectedPeripherals[uuid] === peripheral)
+        let isReconnectPoke = (reconnectPokePeripherals[uuid] === peripheral)
+        guard isInspecting || isReconnectPoke else {
+            peripheral.delegate = nil
+            central.cancelPeripheralConnection(peripheral)
+            return
         }
 
-        peripheral.discoverServices([
-            UUIDs.ancsService,
-            UUIDs.amsService,
-            UUIDs.inspectDeviceInfoService,
-            UUIDs.inspectGenericAccessService
-        ])
+        var startedServiceDiscovery = false
+        if isInspecting {
+            if let name = peripheral.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = name
+                reclassifyPeer(uuid, notifyUpdates: true)
+            }
+
+            if resolvedPeerIdentities[uuid]?.isConfident == true,
+               resolvedPeerIdentities[uuid]?.cleanDisplayName != nil {
+                finishPeripheralInspection(for: uuid)
+            } else {
+                peripheral.discoverServices([
+                    UUIDs.ancsService,
+                    UUIDs.amsService,
+                    UUIDs.inspectDeviceInfoService,
+                    UUIDs.inspectGenericAccessService
+                ])
+                startedServiceDiscovery = true
+            }
+        }
+
+        if isReconnectPoke {
+            if !startedServiceDiscovery {
+                peripheral.discoverServices([
+                    UUIDs.ancsService,
+                    UUIDs.amsService,
+                    UUIDs.inspectGenericAccessService
+                ])
+            }
+            reconnectTimeoutItems[uuid]?.cancel()
+            let releaseItem = DispatchWorkItem { [weak self] in
+                self?.cancelReconnectPoke(for: uuid, restartAdvIfIdle: false)
+            }
+            reconnectTimeoutItems[uuid] = releaseItem
+            queue.asyncAfter(deadline: .now() + .milliseconds(1800), execute: releaseItem)
+        }
     }
 
     public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        // Keep peripheral record until HID unsubscribes or drop cleanly without tearing down active ACL.
-        if !activePeerUUIDs().contains(peripheral.identifier) {
-            inspectedPeripherals.removeValue(forKey: peripheral.identifier)
+        let uuid = peripheral.identifier
+        if inspectedPeripherals[uuid] === peripheral {
+            finishPeripheralInspection(for: uuid)
+        }
+        if reconnectPokePeripherals[uuid] === peripheral {
+            cancelReconnectPoke(for: uuid, restartAdvIfIdle: true)
         }
     }
 
@@ -2299,8 +3037,12 @@ extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDeleg
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
-        if !activePeerUUIDs().contains(peripheral.identifier) {
-            inspectedPeripherals.removeValue(forKey: peripheral.identifier)
+        let uuid = peripheral.identifier
+        if inspectedPeripherals[uuid] === peripheral {
+            finishPeripheralInspection(for: uuid)
+        }
+        if reconnectPokePeripherals[uuid] === peripheral {
+            cancelReconnectPoke(for: uuid, restartAdvIfIdle: true)
         }
     }
 
@@ -2317,6 +3059,12 @@ extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDeleg
         evidence.didCompleteServiceDiscovery = true
         inspectionEvidence[uuid] = evidence
         reclassifyPeer(uuid, notifyUpdates: true)
+
+        if resolvedPeerIdentities[uuid]?.isConfident == true,
+           resolvedPeerIdentities[uuid]?.cleanDisplayName != nil {
+            finishPeripheralInspection(for: uuid)
+            return
+        }
 
         for service in services {
             if service.uuid == UUIDs.inspectDeviceInfoService || service.uuid == UUIDs.deviceInfoService {
@@ -2393,6 +3141,11 @@ extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDeleg
                 reclassifyPeer(uuid, notifyUpdates: true)
             }
         }
+
+        if resolvedPeerIdentities[uuid]?.isConfident == true,
+           resolvedPeerIdentities[uuid]?.cleanDisplayName != nil {
+            finishPeripheralInspection(for: uuid)
+        }
     }
 
     public func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
@@ -2403,5 +3156,9 @@ extension BLEHIDPeripheralTransport: CBCentralManagerDelegate, CBPeripheralDeleg
         else { return }
         inspectionEvidence[uuid, default: PeerInspectionEvidence()].peripheralName = name
         reclassifyPeer(uuid, notifyUpdates: true)
+        if resolvedPeerIdentities[uuid]?.isConfident == true,
+           resolvedPeerIdentities[uuid]?.cleanDisplayName != nil {
+            finishPeripheralInspection(for: uuid)
+        }
     }
 }
